@@ -1,0 +1,1530 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""ccsw — CC Switch 无图形界面配置工具（Claude Code）
+
+切换语义镜像自 farion1231/cc-switch v4.0.44 源码：
+  src-tauri/src/live/floor.rs                关键字段（floor）定义
+  src-tauri/src/live/project/claude.rs       投影 / 墓碑（hot-unset）规则
+  src-tauri/src/services/provider/claude_direct.rs  切换写盘流程
+  src-tauri/src/provider.rs                  Provider / ProviderManager 结构
+
+存储：
+  ~/.cc-switch/config.json     供应商库（MultiAppConfig v2，与 CC Switch 兼容。
+                               GUI 首次启动且无 cc-switch.db 时会把它迁移进 SQLite，
+                               并归档为 config.json.migrated）
+  ~/.claude/settings.json      切换目标（只改 CC Switch 定义的关键字段/独有字段，
+                               用户自己的其他键原样保留）
+
+环境变量覆盖（便于测试/自定义）：
+  CCSW_STORE              供应商库路径
+  CCSW_CLAUDE_SETTINGS    目标 settings.json 路径
+  CCSW_STATE_DIR          本工具的辅助状态目录（默认 ~/.cc-switch/headless）
+  CCSW_TOMBSTONE_TTL      墓碑删除延迟秒数（默认 10，同源码 TOMBSTONE_TTL）
+
+注意：
+  * 本工具只改 settings.json。shell 里 export 的 ANTHROPIC_* 等变量不会被清除，
+    仍会覆盖/影响新会话；要让 ccsw 完整接管供应商，请把这些 export 从 shell 配置中移除。
+  * 供应商行里只投影关键字段与独有字段（与 v4 的 store_into_row 一致），
+    hooks / permissions 等用户键始终留在 live 中，不随供应商切换。
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import difflib
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+from datetime import datetime
+
+# ---------------------------------------------------------------------------
+# 常量：镜像 src-tauri/src/live/floor.rs 与 live/project/claude.rs（v4.0.44）
+# ---------------------------------------------------------------------------
+
+FLOOR_TOP = [
+    "apiKeyHelper",
+    "apiBaseUrl",
+    "primaryModel",
+    "smallFastModel",
+    "apiKey",
+    "model",
+    "fallbackModel",
+    "modelOverrides",
+    "modelPicker",
+    "advisorModel",
+    "awsAuthRefresh",
+    "awsCredentialExport",
+    "gcpAuthRefresh",
+]
+
+PROTOCOL_SELECTORS = [
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_GATEWAY",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+]
+
+FLOOR_ENV_PREFIXES = ["ANTHROPIC_", "AWS_", "VERTEX_REGION_"]
+
+FLOOR_ENV_KEYS = [
+    "CLAUDE_CODE_SUBAGENT_MODEL",
+    "CLOUD_ML_REGION",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+    "CLAUDE_CODE_OAUTH_SCOPES",
+    "CLAUDE_CODE_API_KEY_HELPER_TTL_MS",
+]
+
+EXCLUSIVE_ENV = [
+    "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS",
+    "CLAUDE_CODE_DISABLE_ARTIFACT",
+    "ENABLE_TOOL_SEARCH",
+    "CLAUDE_CODE_DISABLE_THINKING",
+    "DISABLE_INTERLEAVED_THINKING",
+    "CLAUDE_CODE_ALWAYS_ENABLE_EFFORT",
+    "CLAUDE_CODE_EXTRA_BODY",
+    "CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING",
+    "CLAUDE_CODE_SUBAGENT_MODEL_FORCE",
+    "CLAUDE_CODE_AUTO_MODE_SERVER",
+    "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+    "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+    "CLAUDE_CODE_DISABLE_1M_CONTEXT",
+    "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT",
+    "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
+]
+
+# 切换时「先写空串、几秒后删除」的键（运行中的 Claude Code 才能丢掉旧值）
+HOT_UNSET_ENV = [
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL_DESCRIPTION",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL_NAME",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL_DESCRIPTION",
+    "CLAUDE_CODE_SUBAGENT_MODEL",
+]
+
+HOT_UNSET_EXCLUSIVE_ENV = [
+    "CLAUDE_CODE_DISABLE_THINKING",
+    "CLAUDE_CODE_EXTRA_BODY",
+    "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+    "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+    "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+    "CLAUDE_CODE_ALWAYS_ENABLE_EFFORT",
+    "CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING",
+    "CLAUDE_CODE_DISABLE_ARTIFACT",
+    "CLAUDE_CODE_AUTO_MODE_SERVER",
+    "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT",
+    "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
+]
+
+# 旧版本预设留下的有害窗口值：切换时清掉（除非目标供应商自己要写这个键）
+RESIDUE_ENV = {
+    "CLAUDE_CODE_MAX_CONTEXT_TOKENS": ["262144", "372000", "983616"],
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": ["262144", "372000", "1000000"],
+    "CLAUDE_CODE_MAX_OUTPUT_TOKENS": ["131072"],
+}
+
+BEDROCK_BEARER_ENV = "AWS_BEARER_TOKEN_BEDROCK"
+
+HOME = os.path.expanduser("~")
+SENSITIVE = re.compile(r"(TOKEN|KEY|SECRET|PASSWORD|AUTH)", re.I)
+
+
+# ---------------------------------------------------------------------------
+# 路径
+# ---------------------------------------------------------------------------
+
+def store_path() -> str:
+    return os.path.abspath(os.path.expanduser(
+        os.environ.get("CCSW_STORE") or os.path.join(HOME, ".cc-switch", "config.json")))
+
+
+def settings_path() -> str:
+    override = os.environ.get("CCSW_CLAUDE_SETTINGS")
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude")
+    settings = os.path.join(cfg_dir, "settings.json")
+    legacy = os.path.join(cfg_dir, "claude.json")
+    if not os.path.exists(settings) and os.path.exists(legacy):
+        return legacy
+    return settings
+
+
+def state_dir() -> str:
+    d = os.environ.get("CCSW_STATE_DIR") or os.path.join(
+        os.path.dirname(store_path()), "headless")
+    return os.path.abspath(os.path.expanduser(d))
+
+
+def marker_path() -> str:
+    return os.path.join(state_dir(), "claude-tombstones.json")
+
+
+def tombstone_ttl() -> float:
+    try:
+        return float(os.environ.get("CCSW_TOMBSTONE_TTL", "10"))
+    except ValueError:
+        return 10.0
+
+
+def agy_settings_path() -> str:
+    """真实 Antigravity CLI 配置：~/.gemini/antigravity-cli/settings.json"""
+    override = os.environ.get("CCSW_AGY_SETTINGS")
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    return os.path.join(HOME, ".gemini", "antigravity-cli", "settings.json")
+
+
+def agy_customizations_dir() -> str:
+    """CLI / IDE 共用的 MCP、Skills、提示词目录：~/.gemini/config"""
+    override = os.environ.get("CCSW_AGY_CONFIG_DIR")
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    return os.path.join(HOME, ".gemini", "config")
+
+
+def agy_profiles_root() -> str:
+    """Key 卡私有 --gemini_dir 的上级目录：~/.cc-switch/agy"""
+    override = os.environ.get("CCSW_AGY_PROFILES")
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    return os.path.join(os.path.dirname(store_path()), "agy")
+
+
+# ---------------------------------------------------------------------------
+# 基础 IO
+# ---------------------------------------------------------------------------
+
+class CcswError(Exception):
+    pass
+
+
+def read_json(path: str, what: str) -> dict:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        raise CcswError(f"{what}不存在: {path}")
+    except json.JSONDecodeError as e:
+        raise CcswError(
+            f"{what}不是合法 JSON: {path}\n  {e}\n"
+            f"  （若是手改过的文件，请先修复；本工具同样不会写坏它）")
+    if not isinstance(data, dict):
+        raise CcswError(f"{what}根节点必须是 JSON 对象: {path}")
+    return data
+
+
+def read_json_or_none(path: str) -> dict | None:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+
+
+def write_json_atomic(path: str, data: dict, mode: int = 0o600) -> None:
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".ccsw-tmp-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def backup_file(path: str) -> str | None:
+    if not os.path.exists(path):
+        return None
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    dst = f"{path}.ccsw-backup-{stamp}"
+    shutil.copy2(path, dst)
+    os.chmod(dst, 0o600)
+    return dst
+
+
+class FileLock:
+    def __init__(self):
+        self.f = None
+
+    def __enter__(self):
+        os.makedirs(state_dir(), exist_ok=True)
+        self.f = open(os.path.join(state_dir(), ".lock"), "w")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        if self.f:
+            fcntl.flock(self.f, fcntl.LOCK_UN)
+            self.f.close()
+            self.f = None
+
+
+# ---------------------------------------------------------------------------
+# floor / 投影（镜像 floor.rs 与 project/claude.rs）
+# ---------------------------------------------------------------------------
+
+def floor_top(key: str) -> bool:
+    return key in FLOOR_TOP
+
+
+def floor_env(key: str) -> bool:
+    return (any(key.startswith(p) for p in FLOOR_ENV_PREFIXES)
+            or key in PROTOCOL_SELECTORS
+            or key in FLOOR_ENV_KEYS
+            or (key.startswith("CLAUDE_CODE_SKIP_") and key.endswith("_AUTH")))
+
+
+def hot_unset(key: str) -> bool:
+    return (key in HOT_UNSET_ENV
+            or key in PROTOCOL_SELECTORS
+            or key in HOT_UNSET_EXCLUSIVE_ENV)
+
+
+def is_truthy(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return False
+
+
+def has_value(value) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return value.strip() != ""
+    return True
+
+
+def projection(settings_config: dict) -> dict:
+    """供应商行 → 关键字段 + 独有字段（ClaudeProjection::of）。"""
+    if not isinstance(settings_config, dict):
+        raise CcswError("供应商的 settingsConfig 必须是 JSON 对象")
+    top: dict = {}
+    env: dict = {}
+    exclusive: dict = {}
+    for key, value in settings_config.items():
+        if floor_top(key):
+            top[key] = value
+    raw_env = settings_config.get("env")
+    if isinstance(raw_env, dict):
+        for key, value in raw_env.items():
+            if floor_env(key):
+                env[key] = value
+            elif key in EXCLUSIVE_ENV:
+                exclusive[key] = value
+    # 存量 Bedrock API Key 行：顶层 apiKey 投影为 env.AWS_BEARER_TOKEN_BEDROCK
+    if is_truthy(env.get("CLAUDE_CODE_USE_BEDROCK")) and "apiKey" in top:
+        env.setdefault(BEDROCK_BEARER_ENV, top.pop("apiKey"))
+    return {"top": top, "env": env, "exclusive": exclusive}
+
+
+def _residue_match(value, listed: list[str]) -> bool:
+    if isinstance(value, str):
+        return value in listed
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)) and float(value).is_integer():
+        return str(int(value)) in listed
+    return False
+
+
+def plan_switch(live: dict, prev: dict | None, target: dict) -> tuple[dict, list, list]:
+    """算出切换后的 settings.json（direct_patch 的语义等价实现）。"""
+    doc = copy.deepcopy(live)
+    env = doc.get("env")
+    if env is not None and not isinstance(env, dict):
+        raise CcswError("settings.json 的 env 不是对象，拒绝写入")
+    env_present = "env" in doc
+    if env is None:
+        env = {}
+
+    prev_proj = projection(prev.get("settingsConfig", {})) if prev else None
+    target_proj = projection(target.get("settingsConfig", {}))
+    target_top = target_proj["top"]
+    target_env = {**target_proj["env"], **target_proj["exclusive"]}
+
+    removed: list[tuple[str, str]] = []
+    blanked: list[str] = []
+
+    def remove_env(key: str, reason: str) -> None:
+        nonlocal env
+        if key not in env:
+            return
+        if hot_unset(key) and has_value(env[key]):
+            env[key] = ""            # 墓碑：让运行中的会话立刻读到空值
+            if key not in blanked:
+                blanked.append(key)
+        else:
+            env.pop(key, None)
+        removed.append((f"env:{reason}", key))
+
+    # 1) 清空顶层关键字段（目标 supplier 要写的除外）
+    for key in list(doc.keys()):
+        if floor_top(key) and key not in target_top:
+            doc.pop(key)
+            removed.append(("top", key))
+
+    # 2) 清空 env 关键字段（目标 supplier 要写的除外）
+    for key in list(env.keys()):
+        if floor_env(key) and key not in target_env:
+            remove_env(key, "floor")
+
+    # 3) 删除上一家带进来、且值没被用户改过的独有字段
+    if prev_proj:
+        for key, value in prev_proj["exclusive"].items():
+            if key in target_env:
+                continue
+            if key in env and env.get(key) == value:
+                remove_env(key, "exclusive")
+
+    # 4) 清掉旧预设遗留的有害窗口值（目标 supplier 自己要写的除外）
+    for key, listed in RESIDUE_ENV.items():
+        if key in target_env:
+            continue
+        if key in env and _residue_match(env[key], listed):
+            remove_env(key, "residue")
+
+    # 5) 写入目标供应商的键
+    for key, value in target_top.items():
+        doc[key] = value
+    for key, value in target_env.items():
+        env[key] = value
+    if target_env or env_present or env:
+        doc["env"] = env
+
+    return doc, removed, blanked
+
+
+def changed_keys(before: dict, after: dict) -> tuple[list[str], list[str]]:
+    """对比两份 settings，返回 (变化的顶层键名, 变化的 env 键名)。"""
+    top = sorted(k for k in (set(before) | set(after))
+                 if k != "env" and before.get(k) != after.get(k))
+    be = before.get("env") if isinstance(before.get("env"), dict) else {}
+    ae = after.get("env") if isinstance(after.get("env"), dict) else {}
+    env = sorted(k for k in (set(be) | set(ae)) if be.get(k) != ae.get(k))
+    return top, env
+
+
+# ---------------------------------------------------------------------------
+# 供应商库（MultiAppConfig v2：{version:2, claude:{providers:{}, current:""}}）
+# ---------------------------------------------------------------------------
+
+def load_store() -> dict:
+    path = store_path()
+    if not os.path.exists(path):
+        return {"version": 2, "claude": {"providers": {}, "current": ""}}
+    store = read_json(path, "供应商库")
+    if not isinstance(store.get("claude"), dict):
+        store["claude"] = {"providers": {}, "current": ""}
+    claude = store["claude"]
+    if not isinstance(claude.get("providers"), dict):
+        claude["providers"] = {}
+    if not isinstance(claude.get("current"), str):
+        claude["current"] = ""
+    return store
+
+
+def save_store(store: dict) -> None:
+    store.setdefault("version", 2)
+    write_json_atomic(store_path(), store)
+    # 与 CC Switch 一致：写坏可回退
+    try:
+        shutil.copy2(store_path(), store_path() + ".bak")
+    except OSError:
+        pass
+
+
+def claude_store(store: dict) -> dict:
+    return store["claude"]
+
+
+def providers(store: dict) -> dict:
+    return claude_store(store)["providers"]
+
+
+def find_provider(store: dict, ref: str) -> dict:
+    provs = providers(store)
+    if ref in provs:
+        return provs[ref]
+    matches = [p for p in provs.values() if p.get("name") == ref]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        ids = ", ".join(p.get("id", "?") for p in matches)
+        raise CcswError(f"名称 {ref!r} 对应多个供应商: {ids}（请用 id 指定）")
+    raise CcswError(f"找不到供应商: {ref!r}（用 ccsw list 查看）")
+
+
+def current_provider(store: dict) -> dict | None:
+    current = claude_store(store).get("current") or ""
+    return providers(store).get(current) if current else None
+
+
+def ensure_app(store: dict, app: str) -> dict:
+    """取（必要时创建）某个应用的 ProviderManager。"""
+    manager = store.get(app)
+    if not isinstance(manager, dict):
+        manager = {"providers": {}, "current": ""}
+    if not isinstance(manager.get("providers"), dict):
+        manager["providers"] = {}
+    if not isinstance(manager.get("current"), str):
+        manager["current"] = ""
+    store[app] = manager
+    return manager
+
+
+def find_app_provider(store: dict, app: str, ref: str) -> dict:
+    provs = ensure_app(store, app)["providers"]
+    if ref in provs:
+        return provs[ref]
+    matches = [p for p in provs.values() if p.get("name") == ref]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        ids = ", ".join(p.get("id", "?") for p in matches)
+        raise CcswError(f"名称 {ref!r} 对应多个供应商: {ids}（请用 id 指定）")
+    raise CcswError(f"找不到供应商: {ref!r}（用 ccsw agy list 查看）")
+
+
+# ---------------------------------------------------------------------------
+# settings.json 读写
+# ---------------------------------------------------------------------------
+
+def read_settings() -> dict:
+    path = settings_path()
+    if not os.path.exists(path):
+        return {}
+    return read_json(path, "Claude settings")
+
+
+def read_settings_or_empty() -> dict:
+    try:
+        return read_settings()
+    except CcswError:
+        return {}
+
+
+def write_settings(doc: dict) -> str | None:
+    path = settings_path()
+    backup = backup_file(path)
+    write_json_atomic(path, doc, mode=0o600)
+    return backup
+
+
+# ---------------------------------------------------------------------------
+# 墓碑调度（claude-tombstones.json）
+# ---------------------------------------------------------------------------
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def record_tombstones(fresh: list[str], target_set_env: set[str]) -> None:
+    path = marker_path()
+    old = read_json_or_none(path)
+    keys: list[str] = []
+    for key in ([k for k in (old or {}).get("keys", []) if isinstance(k, str)] + fresh):
+        if key in target_set_env or key in keys:
+            continue
+        keys.append(key)
+    if not keys:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        return
+    written_at = old["writtenAtMs"] if old and not fresh else now_ms()
+    payload = {
+        "keys": keys,
+        "writtenAtMs": written_at,
+        "settings": settings_path(),
+    }
+    write_json_atomic(path, payload)
+    _spawn_sweeper()
+
+
+def _spawn_sweeper() -> None:
+    try:
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "_sweep"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            env=os.environ.copy(),
+        )
+    except OSError:
+        pass
+
+
+def sweep_marker(marker: dict) -> list[str]:
+    """删掉标记里仍为 "" 的 env 键；返回删掉的键。"""
+    path = marker.get("settings") or settings_path()
+    if not os.path.exists(path):
+        return []
+    doc = read_json(path, "Claude settings")
+    env = doc.get("env")
+    if not isinstance(env, dict):
+        return []
+    removed = []
+    for key in marker.get("keys", []):
+        if env.get(key) == "":
+            env.pop(key, None)
+            removed.append(key)
+    if removed:
+        write_json_atomic(path, doc, mode=0o600)
+    return removed
+
+
+def recover_sweep_if_due() -> None:
+    marker = read_json_or_none(marker_path())
+    if not marker:
+        return
+    elapsed = time.time() - marker.get("writtenAtMs", 0) / 1000
+    if elapsed < tombstone_ttl():
+        return
+    with FileLock():
+        marker = read_json_or_none(marker_path())
+        if not marker:
+            return
+        if time.time() - marker.get("writtenAtMs", 0) / 1000 < tombstone_ttl():
+            return
+        try:
+            sweep_marker(marker)
+        finally:
+            try:
+                os.unlink(marker_path())
+            except FileNotFoundError:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# 展示
+# ---------------------------------------------------------------------------
+
+def mask_config(cfg) -> dict:
+    out = copy.deepcopy(cfg) if isinstance(cfg, dict) else {}
+    for key in list(out.keys()):
+        if SENSITIVE.search(key) and isinstance(out[key], (str, int, float)):
+            out[key] = "***"
+    env = out.get("env")
+    if isinstance(env, dict):
+        for key in list(env.keys()):
+            if SENSITIVE.search(key):
+                env[key] = "***"
+    return out
+
+
+def fmt_provider_brief(p: dict) -> str:
+    proj = projection(p.get("settingsConfig", {}))
+    env = {**proj["env"], **proj["exclusive"]}
+    parts = []
+    if env.get("ANTHROPIC_BASE_URL"):
+        parts.append(f"base_url={env['ANTHROPIC_BASE_URL']}")
+    if "model" in proj["top"]:
+        parts.append(f"model={proj['top']['model']}")
+    if env.get("ANTHROPIC_MODEL"):
+        parts.append(f"env_model={env['ANTHROPIC_MODEL']}")
+    return ", ".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# 命令
+# ---------------------------------------------------------------------------
+
+def cmd_init(args) -> int:
+    with FileLock():
+        store = load_store()
+        claude = claude_store(store)
+        provs = claude["providers"]
+        live = read_settings_or_empty()
+        proj = projection(live)
+        cfg: dict = dict(proj["top"])
+        env = {**proj["env"], **proj["exclusive"]}
+        if env:
+            cfg["env"] = env
+
+        pid = "live-snapshot"
+        if pid in provs and not args.force:
+            raise CcswError(f"供应商 {pid!r} 已存在；加 --force 可重新抓取 live 覆盖它")
+        provs[pid] = {
+            "id": pid,
+            "name": "当前环境（导入自 live）",
+            "settingsConfig": cfg,
+            "category": "custom",
+            "createdAt": now_ms(),
+            "sortIndex": 0,
+        }
+        if "official" not in provs:
+            provs["official"] = {
+                "id": "official",
+                "name": "官方登录（Anthropic）",
+                "settingsConfig": {},
+                "category": "official",
+                "createdAt": now_ms(),
+                "sortIndex": 1,
+            }
+        if not claude.get("current"):
+            claude["current"] = pid
+        save_store(store)
+
+    print(f"✓ 已创建供应商库: {store_path()}")
+    print(f"  供应商: {pid}（抓取自 {settings_path()}）, official")
+    print(f"  当前:   {claude['current']}")
+    print("  下一步: ccsw add ... 添加供应商，ccsw use <名称|id> 切换")
+    return 0
+
+
+def cmd_list(args) -> int:
+    store = load_store()
+    provs = providers(store)
+    current = claude_store(store).get("current") or ""
+    if not provs:
+        print("供应商库为空。先运行 ccsw init，或 ccsw add 添加供应商。")
+        print(f"库文件: {store_path()}")
+        return 0
+    ordered = sorted(provs.values(),
+                     key=lambda p: (p.get("sortIndex") is None, p.get("sortIndex") or 0,
+                                    p.get("createdAt") or 0))
+    width = max(len(p.get("id", "?")) for p in ordered)
+    print(f"供应商库: {store_path()}")
+    for p in ordered:
+        mark = "*" if p.get("id") == current else " "
+        brief = fmt_provider_brief(p)
+        cat = p.get("category") or "-"
+        print(f" {mark} {p.get('id', '?'):<{width}}  {p.get('name', '')}  [{cat}]"
+              + (f"  {brief}" if brief else ""))
+    if not current:
+        print("（尚未设置 current：ccsw use <名称> 设置）")
+    return 0
+
+
+def cmd_current(args) -> int:
+    store = load_store()
+    p = current_provider(store)
+    if not p:
+        print("当前没有已启用的供应商（current 为空）")
+        return 0
+    live = read_settings_or_empty()
+    prev_ok = True
+    try:
+        after, _, _ = plan_switch(live, p, p)
+        prev_ok = after == live
+    except CcswError:
+        prev_ok = False
+    print(f"当前供应商: {p.get('name')}  (id: {p.get('id')})")
+    brief = fmt_provider_brief(p)
+    if brief:
+        print(f"  {brief}")
+    print(f"  live 状态: {'一致（settings.json 已是该供应商的投影）' if prev_ok else '有漂移（live 与供应商行不一致）'}")
+    return 0
+
+
+def cmd_show(args) -> int:
+    store = load_store()
+    p = find_provider(store, args.ref)
+    data = p if args.reveal else mask_config(p.get("settingsConfig", {}))
+    print(f"# {p.get('id')} — {p.get('name')}")
+    if args.reveal:
+        print(json.dumps(p, ensure_ascii=False, indent=2))
+    else:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        print("# （敏感值已隐藏；--reveal 显示原文）", file=sys.stderr)
+    return 0
+
+
+def cmd_diff(args) -> int:
+    store = load_store()
+    target = find_provider(store, args.ref)
+    prev = current_provider(store)
+    live = read_settings()
+    after, _, _ = plan_switch(live, prev, target)
+    before_lines = json.dumps(mask_config(live), ensure_ascii=False, indent=2).splitlines()
+    after_lines = json.dumps(mask_config(after), ensure_ascii=False, indent=2).splitlines()
+    diff = list(difflib.unified_diff(before_lines, after_lines,
+                                     fromfile="live (masked)", tofile=f"{target.get('id')} (masked)",
+                                     lineterm=""))
+    if not diff:
+        print("无变化：live 已与目标供应商一致。")
+    else:
+        print("\n".join(diff))
+        print("\n# 敏感值已隐藏；这是 ccsw use 将写入的内容", file=sys.stderr)
+    return 0
+
+
+def cmd_use(args) -> int:
+    with FileLock():
+        store = load_store()
+        target = find_provider(store, args.ref)
+        prev = current_provider(store)
+        if prev and prev.get("id") == target.get("id"):
+            print(f"已经在该供应商: {target.get('name')}（重新投影一次 live）")
+        live = read_settings()
+        after, removed, blanked = plan_switch(live, prev, target)
+        tp = projection(target.get("settingsConfig", {}))
+        target_env_set = set(tp["env"]) | set(tp["exclusive"])
+        top_changed, env_changed = changed_keys(live, after)
+
+        backup = write_settings(after)
+        if blanked:
+            record_tombstones(blanked, target_env_set)
+        else:
+            try:
+                os.unlink(marker_path())
+            except FileNotFoundError:
+                pass
+        claude_store(store)["current"] = target["id"]
+        save_store(store)
+
+    print(f"✓ 已切换: {(prev or {}).get('name', '(无)')} → {target.get('name')}")
+    print(f"  settings: {settings_path()}")
+    if backup:
+        print(f"  备份:     {backup}")
+    if top_changed:
+        print(f"  顶层变更: {', '.join(top_changed)}")
+    if env_changed:
+        print(f"  env 变更: {', '.join(env_changed)}")
+    if not top_changed and not env_changed:
+        print("  变更: 无（投影结果与 live 一致）")
+    if blanked:
+        ttl = tombstone_ttl()
+        print(f"  墓碑: {', '.join(blanked)} 先写空串，约 {ttl:g} 秒后自动删除"
+              f"（运行中的会话立即失效旧值）")
+    print(f"  供应商指针: → {target['id']}")
+    return 0
+
+
+def cmd_add(args) -> int:
+    settings_config: dict = {}
+    if args.file:
+        if args.file == "-":
+            try:
+                settings_config = json.load(sys.stdin)
+            except json.JSONDecodeError as e:
+                raise CcswError(f"stdin 不是合法 JSON: {e}")
+        else:
+            settings_config = read_json(os.path.expanduser(args.file), "settingsConfig 文件")
+        if not isinstance(settings_config, dict):
+            raise CcswError("settingsConfig 必须是 JSON 对象")
+    settings_config = copy.deepcopy(settings_config)
+
+    if args.from_env:
+        env = settings_config.setdefault("env", {})
+        for key, value in os.environ.items():
+            if floor_env(key):
+                env[key] = value
+
+    env = settings_config.setdefault("env", {}) if (
+        args.from_env or args.env or args.base_url or args.auth_token or args.api_key
+        or args.model or args.small_fast_model or args.opus or args.sonnet or args.haiku
+        or args.fable or args.subagent_model) else settings_config.get("env")
+
+    def put(key: str, value: str | None) -> None:
+        nonlocal env
+        if value is None:
+            return
+        if not isinstance(env, dict):
+            raise CcswError("settingsConfig 的 env 不是对象")
+        env[key] = value
+
+    if env is not None:
+        put("ANTHROPIC_BASE_URL", args.base_url)
+        put("ANTHROPIC_AUTH_TOKEN", args.auth_token)
+        put("ANTHROPIC_API_KEY", args.api_key)
+        put("ANTHROPIC_MODEL", args.model)
+        put("ANTHROPIC_SMALL_FAST_MODEL", args.small_fast_model)
+        put("ANTHROPIC_DEFAULT_OPUS_MODEL", args.opus)
+        put("ANTHROPIC_DEFAULT_SONNET_MODEL", args.sonnet)
+        put("ANTHROPIC_DEFAULT_HAIKU_MODEL", args.haiku)
+        put("ANTHROPIC_DEFAULT_FABLE_MODEL", args.fable)
+        put("CLAUDE_CODE_SUBAGENT_MODEL", args.subagent_model)
+    for item in args.env or []:
+        if "=" not in item:
+            raise CcswError(f"--env 需要 KEY=VALUE: {item!r}")
+        key, value = item.split("=", 1)
+        if env is None:
+            env = settings_config["env"] = {}
+        env[key] = value
+    if args.top_model is not None:
+        settings_config["model"] = args.top_model
+
+    if env == {}:
+        settings_config.pop("env", None)
+
+    with FileLock():
+        store = load_store()
+        provs = providers(store)
+        pid = args.id or slugify(args.name)
+        if pid in provs and not args.force:
+            raise CcswError(f"供应商 id {pid!r} 已存在；换个 --id 或加 --force 覆盖")
+        sort_index = max((p.get("sortIndex") or 0 for p in provs.values()), default=-1) + 1
+        provider = {
+            "id": pid,
+            "name": args.name,
+            "settingsConfig": settings_config,
+            "category": args.category,
+            "createdAt": now_ms(),
+            "sortIndex": sort_index,
+        }
+        if args.website:
+            provider["websiteUrl"] = args.website
+        if args.icon:
+            provider["icon"] = args.icon
+        provs[pid] = provider
+        save_store(store)
+
+    print(f"✓ 已添加供应商: {pid} — {args.name}")
+    print(f"  存储: {store_path()}")
+    if args.use:
+        return cmd_use(argparse.Namespace(ref=pid))
+    print(f"  切换: ccsw use {pid}")
+    return 0
+
+
+def cmd_remove(args) -> int:
+    with FileLock():
+        store = load_store()
+        p = find_provider(store, args.ref)
+        pid = p["id"]
+        provs = providers(store)
+        provs.pop(pid, None)
+        if claude_store(store).get("current") == pid:
+            claude_store(store)["current"] = ""
+            print("⚠ 删除的是当前供应商，current 已置空（live 不会自动回退，可再用 ccsw use 指定）")
+        save_store(store)
+    print(f"✓ 已删除供应商: {pid} — {p.get('name')}")
+    return 0
+
+
+def cmd_path(args) -> int:
+    print(f"store:    {store_path()}")
+    print(f"settings: {settings_path()}")
+    print(f"state:    {state_dir()}")
+    return 0
+
+
+def cmd__sweep(args) -> int:
+    marker = read_json_or_none(marker_path())
+    if not marker:
+        return 0
+    elapsed = time.time() - marker.get("writtenAtMs", 0) / 1000
+    ttl = tombstone_ttl()
+    if elapsed < ttl:
+        time.sleep(ttl - elapsed)
+    with FileLock():
+        marker2 = read_json_or_none(marker_path())
+        if not marker2 or marker2.get("writtenAtMs") != marker.get("writtenAtMs"):
+            return 0  # 期间又发生切换，交给新的调度
+        sweep_marker(marker2)
+        try:
+            os.unlink(marker_path())
+        except FileNotFoundError:
+            pass
+    return 0
+
+
+def slugify(name: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", (name or "").lower()).strip("-")
+    return slug or "provider"
+
+
+# ---------------------------------------------------------------------------
+# Antigravity CLI（agy / 反重力）
+#
+# 镜像 src-tauri/src/agy_config.rs 与 services/provider/agy_direct.rs（v4.0.44）：
+#   供应商行   {env:{GEMINI_API_KEY, GOOGLE_GEMINI_BASE_URL},
+#              config:{model:{name:"显示名"}}}
+#   官方卡     不写真实 settings.json；启动时 agy --model=<显示名>（仅本次会话）
+#   Key 卡     私有目录 ~/.cc-switch/agy/<id>/antigravity-cli/settings.json
+#              {modelProvider:"gemini", model:"显示名"}，config 软链到 ~/.gemini/config；
+#              启动 agy --gemini_dir=<私有目录>，Key/端点只经环境变量传入（不写盘、不进命令行）
+#   校验       端点必须与 Key 一起出现；值必须单行字符串；没有 Key 时按原生登录处理
+# ---------------------------------------------------------------------------
+
+def agy_is_official(provider: dict) -> bool:
+    if (provider.get("category") or "") == "official":
+        return True
+    meta = provider.get("meta")
+    if isinstance(meta, dict):
+        return (meta.get("partnerPromotionKey") or meta.get("partner_promotion_key")) == "google-official"
+    return False
+
+
+def _agy_env(settings: dict) -> dict:
+    env = settings.get("env")
+    return env if isinstance(env, dict) else {}
+
+
+def _non_empty_str(value):
+    return value if isinstance(value, str) and value.strip() != "" else None
+
+
+def agy_projection(settings: dict) -> dict:
+    """镜像 AgyProjection::of：api_key / base_url / model。"""
+    if not isinstance(settings, dict):
+        raise CcswError("agy 供应商的 settingsConfig 必须是 JSON 对象")
+    env = _agy_env(settings)
+    model = None
+    cfg = settings.get("config")
+    if isinstance(cfg, dict) and isinstance(cfg.get("model"), dict):
+        model = _non_empty_str(cfg["model"].get("name"))
+    if model is None:
+        model = _non_empty_str(env.get("GEMINI_MODEL"))
+    return {
+        "api_key": _non_empty_str(env.get("GEMINI_API_KEY")),
+        "base_url": _non_empty_str(env.get("GOOGLE_GEMINI_BASE_URL")),
+        "model": model,
+    }
+
+
+def agy_live_settings(provider: dict) -> dict:
+    """镜像 live_settings：校验字符串/单行，官方卡剥离 Key 与端点。"""
+    cfg = copy.deepcopy(provider.get("settingsConfig") or {})
+    if not isinstance(cfg, dict):
+        raise CcswError("agy 供应商的 settingsConfig 必须是 JSON 对象")
+    values = []
+    env = _agy_env(cfg)
+    values += [env.get("GEMINI_API_KEY"), env.get("GOOGLE_GEMINI_BASE_URL"), env.get("GEMINI_MODEL")]
+    cfg_model = cfg.get("config")
+    if isinstance(cfg_model, dict) and isinstance(cfg_model.get("model"), dict):
+        values.append(cfg_model["model"].get("name"))
+    for value in values:
+        if value is None:
+            continue
+        if not isinstance(value, str):
+            raise CcswError("Antigravity 的凭据、端点和模型都必须是字符串")
+        if any(unicodedata.category(ch) == "Cc" for ch in value):
+            raise CcswError("Antigravity 的凭据、端点和模型必须是单行值")
+    if agy_is_official(provider):
+        if isinstance(cfg.get("env"), dict):
+            cfg["env"].pop("GEMINI_API_KEY", None)
+            cfg["env"].pop("GOOGLE_GEMINI_BASE_URL", None)
+        else:
+            cfg["env"] = {}
+    proj = agy_projection(cfg)
+    if proj["base_url"] and not proj["api_key"]:
+        raise CcswError("Antigravity 配置缺少必需字段: GEMINI_API_KEY（填了端点就必须有 Key）")
+    return cfg
+
+
+def _fnv1a(data: bytes) -> int:
+    h = 0xCBF2_9CE4_8422_2325
+    for byte in data:
+        h = ((h ^ byte) * 0x0100_0000_01B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def agy_profile_dir_name(provider_id: str) -> str:
+    """镜像 profile_dir_name：不安全 id 换成 <前缀>-<16位哈希>，保证跨版本稳定。"""
+    safe = (bool(provider_id) and provider_id not in (".", "..") and len(provider_id) <= 64
+            and all(ch.isascii() and (ch.isalnum() or ch in "-_.") for ch in provider_id))
+    if safe:
+        return provider_id
+    prefix = "".join(ch for ch in provider_id
+                     if ch.isascii() and (ch.isalnum() or ch in "-_"))[:32]
+    return f"{prefix}-{_fnv1a(provider_id.encode('utf-8')):016x}"
+
+
+def agy_profile_dir(provider_id: str) -> str:
+    return os.path.join(agy_profiles_root(), agy_profile_dir_name(provider_id))
+
+
+def _agy_link_shared_config(link: str, target: str) -> None:
+    os.makedirs(target, exist_ok=True)
+    if os.path.islink(link):
+        if os.readlink(link) == target:
+            return
+        os.unlink(link)
+    elif os.path.exists(link):
+        print(f"ccsw: 警告: {link} 是真实目录，保持不动（不改共享链接）", file=sys.stderr)
+        return
+    os.symlink(target, link)
+
+
+def agy_prepare_key_profile(provider_id: str, proj: dict) -> str:
+    """建好/更新 Key 卡的私有 --gemini_dir（settings.json 不含 Key）。"""
+    directory = agy_profile_dir(provider_id)
+    settings = os.path.join(directory, "antigravity-cli", "settings.json")
+    doc = read_json_or_none(settings)
+    if not isinstance(doc, dict):
+        doc = {}
+    doc["modelProvider"] = "gemini"
+    if proj.get("model"):
+        doc["model"] = proj["model"]
+    else:
+        doc.pop("model", None)
+    write_json_atomic(settings, doc)  # 0600
+    _agy_link_shared_config(os.path.join(directory, "config"), agy_customizations_dir())
+    return directory
+
+
+def agy_launch(provider: dict) -> tuple[list[str], dict, list[str]]:
+    """返回 (agy 参数, 要设置的环境变量, 要清除的环境变量)。"""
+    cfg = agy_live_settings(provider)
+    proj = agy_projection(cfg)
+    if proj["api_key"]:  # Key 卡
+        directory = agy_prepare_key_profile(provider["id"], proj)
+        sets = {"GEMINI_API_KEY": proj["api_key"]}
+        unsets: list[str] = []
+        if proj["base_url"]:
+            sets["GOOGLE_GEMINI_BASE_URL"] = proj["base_url"]
+        else:
+            unsets.append("GOOGLE_GEMINI_BASE_URL")
+        return [f"--gemini_dir={directory}"], sets, unsets
+    # 官方登录 / 仅模型：原生 agy，模型按会话传 --model
+    args = [f"--model={proj['model']}"] if proj["model"] else []
+    return args, {}, []
+
+
+def find_agy_bin() -> str:
+    found = shutil.which("agy")
+    if found:
+        return found
+    for cand in (os.path.join(HOME, ".local", "bin", "agy"),
+                 "/usr/local/bin/agy", "/opt/homebrew/bin/agy"):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    raise CcswError("找不到 agy 可执行文件（Antigravity CLI 未安装或不在 PATH）")
+
+
+def cmd_agy_init(args) -> int:
+    real = agy_settings_path()
+    if not os.path.exists(real):
+        raise CcswError(f"Antigravity 配置文件不存在: {real}（先运行 agy 完成登录/初始化）")
+    doc = read_json(real, "Antigravity settings")
+    model = _non_empty_str(doc.get("model"))
+    if not model:
+        print(f"当前 {real} 没有 model 字段，跳过导入（只有带模型的配置才会作为 default 导入）")
+        return 0
+    with FileLock():
+        store = load_store()
+        manager = ensure_app(store, "agy")
+        provs = manager["providers"]
+        if "default" in provs and not args.force:
+            raise CcswError("供应商 'default' 已存在；加 --force 重新导入")
+        provs["default"] = {
+            "id": "default",
+            "name": "官方登录（导入）",
+            "settingsConfig": {"config": {"model": {"name": model}}},
+            "category": "official",
+            "createdAt": now_ms(),
+            "sortIndex": 0,
+        }
+        if not manager.get("current"):
+            manager["current"] = "default"
+        save_store(store)
+    print(f"✓ 已导入 Antigravity 官方卡: default（model={model}）")
+    print(f"  存储: {store_path()}")
+    print("  启动: ccsw agy run default")
+    return 0
+
+
+def cmd_agy_list(args) -> int:
+    store = load_store()
+    manager = ensure_app(store, "agy")
+    provs = manager["providers"]
+    current = manager.get("current") or ""
+    if not provs:
+        print("agy 供应商库为空。先运行 ccsw agy init，或 ccsw agy add 添加。")
+        print(f"库文件: {store_path()}")
+        return 0
+    ordered = sorted(provs.values(),
+                     key=lambda p: (p.get("sortIndex") is None, p.get("sortIndex") or 0,
+                                    p.get("createdAt") or 0))
+    width = max(len(p.get("id", "?")) for p in ordered)
+    print(f"agy 供应商库: {store_path()}")
+    for p in ordered:
+        mark = "*" if p.get("id") == current else " "
+        proj = agy_projection(p.get("settingsConfig") or {})
+        if agy_is_official(p):
+            mode = "官方登录"
+        elif proj["api_key"]:
+            mode = "Key"
+        else:
+            mode = "原生登录"
+        brief = []
+        if proj["model"]:
+            brief.append(f"model={proj['model']}")
+        if proj["base_url"]:
+            brief.append(f"endpoint={proj['base_url']}")
+        print(f" {mark} {p.get('id', '?'):<{width}}  {p.get('name', '')}  [{mode}]"
+              + (f"  {', '.join(brief)}" if brief else ""))
+    if not current:
+        print("（尚未设置 current：ccsw agy use <名称> 设置）")
+    return 0
+
+
+def cmd_agy_current(args) -> int:
+    store = load_store()
+    manager = ensure_app(store, "agy")
+    current = manager.get("current") or ""
+    provider = manager["providers"].get(current) if current else None
+    if not provider:
+        print("agy 当前没有已设置的卡（current 为空）")
+        return 0
+    proj = agy_projection(provider.get("settingsConfig") or {})
+    print(f"agy 当前卡: {provider.get('name')}  (id: {provider.get('id')})")
+    if proj["model"]:
+        print(f"  model: {proj['model']}")
+    if agy_is_official(provider):
+        real = agy_settings_path()
+        if os.path.exists(real):
+            live = read_json(real, "Antigravity settings")
+            live_model = _non_empty_str(live.get("model"))
+            print(f"  模式: 官方登录（真实配置 model={live_model or '(无)'}；"
+                  f"启动时按卡上 model 传 --model）")
+        else:
+            print("  模式: 官方登录（真实 Antigravity 配置不存在）")
+    elif proj["api_key"]:
+        d = agy_profile_dir(provider["id"])
+        settings = os.path.join(d, "antigravity-cli", "settings.json")
+        state = "已准备" if os.path.exists(settings) else "未准备（运行 ccsw agy run 或 use 时创建）"
+        print(f"  模式: Key（私有目录: {d}，{state}）")
+    else:
+        print("  模式: 原生登录（卡上无 Key，按模型启动）")
+    return 0
+
+
+def cmd_agy_show(args) -> int:
+    store = load_store()
+    provider = find_app_provider(store, "agy", args.ref)
+    data = provider if args.reveal else mask_config(provider.get("settingsConfig", {}))
+    print(f"# agy {provider.get('id')} — {provider.get('name')}")
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+    if not args.reveal:
+        print("# （敏感值已隐藏；--reveal 显示原文）", file=sys.stderr)
+    return 0
+
+
+def cmd_agy_add(args) -> int:
+    settings_config: dict = {}
+    if args.file:
+        if args.file == "-":
+            try:
+                settings_config = json.load(sys.stdin)
+            except json.JSONDecodeError as e:
+                raise CcswError(f"stdin 不是合法 JSON: {e}")
+        else:
+            settings_config = read_json(os.path.expanduser(args.file), "settingsConfig 文件")
+    if not isinstance(settings_config, dict):
+        raise CcswError("settingsConfig 必须是 JSON 对象")
+    settings_config = copy.deepcopy(settings_config)
+
+    if args.official and (args.api_key or args.endpoint):
+        raise CcswError("--official 卡不接受 --api-key/--endpoint（官方登录不带 Key）")
+
+    if args.api_key:
+        env = settings_config.setdefault("env", {})
+        if not isinstance(env, dict):
+            raise CcswError("settingsConfig 的 env 不是对象")
+        env["GEMINI_API_KEY"] = args.api_key
+    if args.endpoint:
+        env = settings_config.setdefault("env", {})
+        if not isinstance(env, dict):
+            raise CcswError("settingsConfig 的 env 不是对象")
+        env["GOOGLE_GEMINI_BASE_URL"] = args.endpoint
+    for item in args.env or []:
+        if "=" not in item:
+            raise CcswError(f"--env 需要 KEY=VALUE: {item!r}")
+        key, value = item.split("=", 1)
+        env = settings_config.setdefault("env", {})
+        if not isinstance(env, dict):
+            raise CcswError("settingsConfig 的 env 不是对象")
+        env[key] = value
+    if args.model:
+        cfg = settings_config.setdefault("config", {})
+        if not isinstance(cfg, dict):
+            raise CcswError("settingsConfig 的 config 不是对象")
+        cfg.setdefault("model", {})
+        if not isinstance(cfg["model"], dict):
+            raise CcswError("settingsConfig 的 config.model 不是对象")
+        cfg["model"]["name"] = args.model
+    if settings_config.get("env") == {}:
+        settings_config.pop("env", None)
+
+    category = "official" if args.official else (args.category or
+               ("third_party" if args.api_key else "custom"))
+    provider = {
+        "id": args.id or slugify(args.name),
+        "name": args.name,
+        "settingsConfig": settings_config,
+        "category": category,
+        "createdAt": now_ms(),
+    }
+    agy_live_settings(provider)  # 校验：端点必须配 Key、值必须单行字符串
+
+    with FileLock():
+        store = load_store()
+        manager = ensure_app(store, "agy")
+        provs = manager["providers"]
+        pid = provider["id"]
+        if pid in provs and not args.force:
+            raise CcswError(f"供应商 id {pid!r} 已存在；换个 --id 或加 --force 覆盖")
+        provider["sortIndex"] = max((p.get("sortIndex") or 0 for p in provs.values()), default=-1) + 1
+        provs[pid] = provider
+        save_store(store)
+
+    print(f"✓ 已添加 agy 供应商: {pid} — {args.name}  [{category}]")
+    print(f"  存储: {store_path()}")
+    if args.use:
+        return cmd_agy_use(argparse.Namespace(ref=pid))
+    print(f"  启动: ccsw agy run {pid}")
+    return 0
+
+
+def cmd_agy_use(args) -> int:
+    with FileLock():
+        store = load_store()
+        manager = ensure_app(store, "agy")
+        provider = find_app_provider(store, "agy", args.ref)
+        cfg = agy_live_settings(provider)
+        proj = agy_projection(cfg)
+        directory = None
+        if proj["api_key"]:
+            directory = agy_prepare_key_profile(provider["id"], proj)
+        manager["current"] = provider["id"]
+        save_store(store)
+    print(f"✓ agy 当前卡: {provider.get('name')}  (id: {provider.get('id')})")
+    if proj["model"]:
+        print(f"  model: {proj['model']}")
+    if agy_is_official(provider):
+        print("  官方登录卡：不写真实 settings.json；启动时以 --model 生效")
+    elif proj["api_key"]:
+        print(f"  Key 卡私有目录: {directory}")
+        print("  Key/端点只经环境变量传给 agy，不写盘、不进命令行")
+    else:
+        print("  原生登录卡：卡上无 Key，按模型启动")
+    print(f"  启动: ccsw agy run {provider['id']}")
+    return 0
+
+
+def cmd_agy_run(args) -> int:
+    store = load_store()
+    provider = find_app_provider(store, "agy", args.ref)
+    launch_args, sets, unsets = agy_launch(provider)
+    extra = list(args.extra or [])
+    if extra and extra[0] == "--":
+        extra = extra[1:]
+    binary = find_agy_bin()
+    env = os.environ.copy()
+    for key in unsets:
+        env.pop(key, None)
+    env.update(sets)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execvpe(binary, [binary, *launch_args, *extra], env)
+    return 0
+
+
+def cmd_agy_remove(args) -> int:
+    with FileLock():
+        store = load_store()
+        manager = ensure_app(store, "agy")
+        provider = find_app_provider(store, "agy", args.ref)
+        pid = provider["id"]
+        manager["providers"].pop(pid, None)
+        if manager.get("current") == pid:
+            manager["current"] = ""
+            print("⚠ 删除的是当前卡，current 已置空")
+        save_store(store)
+    print(f"✓ 已删除 agy 供应商: {pid} — {provider.get('name')}")
+    print(f"  （私有目录 {agy_profile_dir(pid)} 保留：会话记录在里面，删除目录会丢历史）")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="ccsw",
+        description="CC Switch 无图形界面配置工具（Claude Code）。"
+                    "切换语义镜像 farion1231/cc-switch v4.0.44。",
+        epilog="示例:\n"
+               "  ccsw init\n"
+               "  ccsw add --name DeepSeek --base-url https://api.deepseek.com/anthropic \\\n"
+               "      --auth-token sk-xxx --model deepseek-chat --env CLAUDE_CODE_DISABLE_ARTIFACT=1\n"
+               "  ccsw add --name 当前环境 --from-env\n"
+               "  ccsw use DeepSeek\n"
+               "  ccsw diff DeepSeek\n"
+               "\n"
+               "Antigravity（agy / 反重力）:\n"
+               "  ccsw agy init                       # 导入当前官方登录卡\n"
+               "  ccsw agy run default                # 官方登录启动\n"
+               "  ccsw agy add --name Relay --api-key sk-x \\\n"
+               "      --endpoint https://relay.example --model \"Gemini 3.8 Flash (Medium)\"\n"
+               "  ccsw agy run Relay -- --dangerously-skip-permissions\n",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_init = sub.add_parser("init", help="用当前 live 配置初始化供应商库（含 live-snapshot 与 official）")
+    p_init.add_argument("--force", action="store_true", help="重新抓取 live 覆盖 live-snapshot")
+    p_init.set_defaults(func=cmd_init)
+
+    p_list = sub.add_parser("list", aliases=["ls"], help="列出供应商")
+    p_list.set_defaults(func=cmd_list)
+
+    p_cur = sub.add_parser("current", help="显示当前供应商及 live 一致性")
+    p_cur.set_defaults(func=cmd_current)
+
+    p_show = sub.add_parser("show", help="显示供应商配置（默认隐藏敏感值）")
+    p_show.add_argument("ref", help="供应商 id 或名称")
+    p_show.add_argument("--reveal", action="store_true", help="显示敏感值原文")
+    p_show.set_defaults(func=cmd_show)
+
+    p_diff = sub.add_parser("diff", help="预览切换到某供应商会改动什么（不写盘）")
+    p_diff.add_argument("ref", help="供应商 id 或名称")
+    p_diff.set_defaults(func=cmd_diff)
+
+    p_use = sub.add_parser("use", aliases=["switch"], help="切换到某供应商（写 settings.json）")
+    p_use.add_argument("ref", help="供应商 id 或名称")
+    p_use.set_defaults(func=cmd_use)
+
+    p_add = sub.add_parser("add", help="添加供应商")
+    p_add.add_argument("--name", required=True, help="显示名称")
+    p_add.add_argument("--id", help="供应商 id（默认由 name 生成）")
+    p_add.add_argument("--file", help="从 JSON 文件读取 settingsConfig（- 表示 stdin）")
+    p_add.add_argument("--from-env", action="store_true",
+                       help="把当前 shell 环境里的关键 env（ANTHROPIC_* 等）抓进供应商")
+    p_add.add_argument("--base-url", help="ANTHROPIC_BASE_URL")
+    p_add.add_argument("--auth-token", help="ANTHROPIC_AUTH_TOKEN")
+    p_add.add_argument("--api-key", help="ANTHROPIC_API_KEY")
+    p_add.add_argument("--model", help="env.ANTHROPIC_MODEL")
+    p_add.add_argument("--small-fast-model", help="env.ANTHROPIC_SMALL_FAST_MODEL")
+    p_add.add_argument("--opus", help="env.ANTHROPIC_DEFAULT_OPUS_MODEL")
+    p_add.add_argument("--sonnet", help="env.ANTHROPIC_DEFAULT_SONNET_MODEL")
+    p_add.add_argument("--haiku", help="env.ANTHROPIC_DEFAULT_HAIKU_MODEL")
+    p_add.add_argument("--fable", help="env.ANTHROPIC_DEFAULT_FABLE_MODEL")
+    p_add.add_argument("--subagent-model", help="env.CLAUDE_CODE_SUBAGENT_MODEL")
+    p_add.add_argument("--top-model", help="顶层 model（/model 记住的模型名）")
+    p_add.add_argument("--env", action="append", metavar="KEY=VALUE",
+                       help="追加任意 env 键（可重复）")
+    p_add.add_argument("--category", default="custom",
+                       help="分类（official/cn_official/cloud_provider/aggregator/third_party/custom/local）")
+    p_add.add_argument("--website", help="官网 URL")
+    p_add.add_argument("--icon", help="图标名")
+    p_add.add_argument("--force", action="store_true", help="覆盖同 id 供应商")
+    p_add.add_argument("--use", action="store_true", help="添加后立即切换")
+    p_add.set_defaults(func=cmd_add)
+
+    p_rm = sub.add_parser("remove", aliases=["rm"], help="删除供应商（不改 live）")
+    p_rm.add_argument("ref", help="供应商 id 或名称")
+    p_rm.set_defaults(func=cmd_remove)
+
+    p_path = sub.add_parser("path", help="显示各文件路径")
+    p_path.set_defaults(func=cmd_path)
+
+    p_sweep = sub.add_parser("_sweep")
+    p_sweep.set_defaults(func=cmd__sweep)
+
+    p_agy = sub.add_parser("agy", help="Antigravity CLI（反重力）无界面配置")
+    agy_sub = p_agy.add_subparsers(dest="agy_cmd")
+    p_agy.set_defaults(func=lambda _a, _p=p_agy: (_p.print_help(), 0)[1])
+
+    a_init = agy_sub.add_parser("init", help="从 ~/.gemini/antigravity-cli/settings.json 导入官方卡")
+    a_init.add_argument("--force", action="store_true", help="重新导入覆盖 default 卡")
+    a_init.set_defaults(func=cmd_agy_init)
+
+    a_list = agy_sub.add_parser("list", aliases=["ls"], help="列出 agy 供应商")
+    a_list.set_defaults(func=cmd_agy_list)
+
+    a_cur = agy_sub.add_parser("current", help="显示当前 agy 卡")
+    a_cur.set_defaults(func=cmd_agy_current)
+
+    a_show = agy_sub.add_parser("show", help="显示 agy 供应商配置（默认隐藏敏感值）")
+    a_show.add_argument("ref", help="供应商 id 或名称")
+    a_show.add_argument("--reveal", action="store_true", help="显示敏感值原文")
+    a_show.set_defaults(func=cmd_agy_show)
+
+    a_add = agy_sub.add_parser("add", help="添加 agy 供应商")
+    a_add.add_argument("--name", required=True, help="显示名称")
+    a_add.add_argument("--id", help="供应商 id（默认由 name 生成）")
+    a_add.add_argument("--api-key", help="env.GEMINI_API_KEY（第三方 Key 卡）")
+    a_add.add_argument("--endpoint", help="env.GOOGLE_GEMINI_BASE_URL（需同时给 Key；留空用 Google 默认端点）")
+    a_add.add_argument("--model", help='模型显示名，如 "Gemini 3.8 Flash (Medium)"')
+    a_add.add_argument("--env", action="append", metavar="KEY=VALUE",
+                       help="追加任意 env 键（如 GEMINI_MODEL=...，可重复）")
+    a_add.add_argument("--file", help="从 JSON 文件读取 settingsConfig（- 表示 stdin）")
+    a_add.add_argument("--official", action="store_true", help="官方登录卡（不带 Key/端点）")
+    a_add.add_argument("--category", help="分类（默认 official / third_party / custom）")
+    a_add.add_argument("--force", action="store_true", help="覆盖同 id 供应商")
+    a_add.add_argument("--use", action="store_true", help="添加后设为当前卡")
+    a_add.set_defaults(func=cmd_agy_add)
+
+    a_use = agy_sub.add_parser("use", aliases=["switch"], help="设为当前卡（Key 卡会准备私有目录）")
+    a_use.add_argument("ref", help="供应商 id 或名称")
+    a_use.set_defaults(func=cmd_agy_use)
+
+    a_run = agy_sub.add_parser("run", help="按该卡启动 agy（额外参数放在 -- 后）")
+    a_run.add_argument("ref", help="供应商 id 或名称")
+    a_run.add_argument("extra", nargs=argparse.REMAINDER, help="传给 agy 的额外参数")
+    a_run.set_defaults(func=cmd_agy_run)
+
+    a_rm = agy_sub.add_parser("remove", aliases=["rm"], help="删除 agy 供应商（保留私有目录）")
+    a_rm.add_argument("ref", help="供应商 id 或名称")
+    a_rm.set_defaults(func=cmd_agy_remove)
+
+    return parser
+
+
+def main(argv: list[str]) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "cmd", None):
+        parser.print_help()
+        return 0
+    try:
+        if args.cmd != "_sweep":
+            recover_sweep_if_due()
+        return args.func(args)
+    except CcswError as e:
+        print(f"ccsw: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
