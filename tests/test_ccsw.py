@@ -6,12 +6,17 @@
     python3 -m unittest discover -s tests -v
 """
 
+import fcntl
 import json
 import os
+import pty
+import select
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -448,6 +453,76 @@ class CcswTest(unittest.TestCase):
         self.write_quota("b@example.com", gem_5h=0.8, gem_week=0.6)
         self.ccsw("agy", "run", "--no-auto", "default", "--", "--version")
         self.assertEqual(self.live_email(), "a@example.com")
+
+    # -- detect / tui ----------------------------------------------------
+    def test_detect_json_never_leaks_secrets(self):
+        self.ccsw("agy", "init")
+        proc = self.ccsw("detect", "--json",
+                         extra_env={"ANTHROPIC_AUTH_TOKEN": "topsecret-value",
+                                    "DEEPSEEK_API_KEY": "deep-secret"})
+        self.assertNotIn("topsecret-value", proc.stdout)
+        self.assertNotIn("deep-secret", proc.stdout)
+        data = json.loads(proc.stdout)
+        self.assertIn("tools", data)
+        self.assertIn("claudeLogin", data)
+        self.assertIn("state", data)
+        self.assertIn("env", data)
+        tool_names = {tool["command"] for tool in data["tools"]}
+        self.assertIn("claude", tool_names)
+        self.assertIn("agy", tool_names)
+        token = next(item for item in data["env"]["secrets"]
+                     if item["name"] == "ANTHROPIC_AUTH_TOKEN")
+        self.assertTrue(token["set"])
+        self.assertEqual(token["length"], len("topsecret-value"))
+        self.assertNotIn("value", token)
+        self.assertIn("agyToken", data["state"]["paths"])
+
+    def test_detect_human_sections(self):
+        out = self.ccsw("detect").stdout
+        for section in ("AI CLI", "Claude Code", "Antigravity CLI",
+                        "环境变量", "存储", "建议"):
+            self.assertIn(section, out)
+
+    def test_tui_requires_tty(self):
+        proc = self.ccsw("tui", expect=1)
+        self.assertIn("交互终端", proc.stderr)
+
+    def test_tui_starts_and_quits(self):
+        try:
+            master, slave = pty.openpty()
+        except OSError:
+            self.skipTest("pty unavailable")
+        try:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 110, 0, 0))
+            env = dict(self.env)
+            env["TERM"] = "xterm-256color"
+            proc = subprocess.Popen([sys.executable, str(CCSW), "tui"],
+                                    stdin=slave, stdout=slave, stderr=slave,
+                                    env=env, close_fds=True)
+            os.close(slave)
+            time.sleep(1.0)
+            screen = b""
+            while select.select([master], [], [], 0.1)[0]:
+                try:
+                    screen += os.read(master, 65536)
+                except OSError:
+                    break
+            os.write(master, b"q")
+            try:
+                code = proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                self.fail("ccsw tui did not quit on q")
+            self.assertEqual(code, 0)
+            text = screen.decode("utf-8", "ignore")
+            self.assertIn("ccsw", text)
+            self.assertIn("agy", text)
+        finally:
+            try:
+                os.close(master)
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

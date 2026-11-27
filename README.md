@@ -5,6 +5,8 @@
 - **Claude Code** —— 供应商（API 中转/官方登录）切换，直接改写 `~/.claude/settings.json`
 - **Antigravity CLI（`agy` / 反重力）** —— 官方登录卡与第三方 Key 卡的配置与启动
 - **多 Antigravity 账号** —— 账号收录、切号、额度查询，以及**额度耗尽自动切换 / 重置切回主账号 / 启动前预检**（upstream 只有手动切号，自动轮换是本项目增强）
+- **环境检测** —— `ccsw detect` 扫描已装 AI CLI/版本、Claude/agy 登录态、常见 Key 环境变量（脱敏）与 CC Switch 存储摘要，并给出导入建议
+- **终端仪表盘** —— `ccsw tui` 用 curses 在一个界面里查看/切换供应商、agy 卡与账号，刷新额度
 
 供应商存储与 CC Switch 兼容：`~/.cc-switch/config.json`（`MultiAppConfig` v2，0600）。
 切换语义对齐 CC Switch **v4.0.44** 源码（见[语义对照](#语义对照upstream-v4044)）。
@@ -75,6 +77,10 @@ ccsw agy account capture --primary   # 收录当前登录账号为主账号
 ccsw agy quota                       # 查询当前账号额度（agy -p /usage）
 ccsw agy auto                        # 5h 额度耗尽时自动切到有额度的账号
 ccsw agy auto --watch --interval 300 # 常驻监听；主账号重置后自动切回
+
+# 5. 环境检测与终端仪表盘
+ccsw detect                          # AI CLI/版本、登录态、Key(脱敏)、存储摘要
+ccsw tui                             # 交互式仪表盘（1/2/3/4 切换面板，Tab 循环）
 ```
 
 模型显示名可用 `agy models` 查询（第一列是 CLI 别名，**第二列**才是可写入配置的显示名）。
@@ -96,6 +102,13 @@ ccsw agy auto --watch --interval 300 # 常驻监听；主账号重置后自动�
 | `ccsw path` | 显示存储/目标文件路径 |
 
 `<ref>` 可以是供应商 id 或完整名称。
+
+### 通用
+
+| 命令 | 说明 |
+|---|---|
+| `ccsw detect [--json]` | 环境检测：AI CLI/版本、登录态、Key（脱敏）、存储摘要与建议 |
+| `ccsw tui` | 终端仪表盘（只读 + 基础切换操作，需交互终端） |
 
 ### Antigravity CLI
 
@@ -167,6 +180,29 @@ ccsw agy auto --watch --interval 300 # 常驻监听；主账号重置后自动�
     时默认拒绝切换（`--force` 强制）。运行中的会话不会热切号，续期可能把旧令牌写回。
 - 额度缓存 TTL 默认 120 秒（`CCSW_AGY_QUOTA_TTL`），过期后重新查询。
 
+## 环境检测（ccsw detect）
+
+只读扫描当前用户环境，输出四类信息与操作建议：
+
+- **AI CLI**：`claude`、`codex`、`gemini`、`agy`、`opencode`、`grok`、`qwen`、`crush`、`kimi`、`dsh`、`pi` 是否安装及 `--version`；
+- **登录态**：Claude Code（`oauthAccount` 身份、凭据文件是否存在）、agy（登录令牌邮箱）、当前供应商/卡片；
+- **环境变量**：`ANTHROPIC_*`、`OPENAI_API_KEY`、`GEMINI_API_KEY`、`GOOGLE_API_KEY`、`DEEPSEEK_API_KEY` 等 Key **只显示是否设置与长度，不显示值**；模型/地址类非敏感变量显示值；
+- **存储摘要**：供应商库、agy 账号库、令牌路径、当前指针、运行中的 agy 进程。
+
+`--json` 输出结构化结果。检测不读取其他用户/其他 HOME，也不读取 Key 明文。
+
+## 终端仪表盘（ccsw tui）
+
+需在交互终端（TTY）运行，4 个面板：
+
+1. **Claude 供应商** —— 当前供应商与列表；Enter 切换
+2. **agy 卡** —— 官方/Key 卡；Enter 设为当前卡，`g` 直接启动 agy
+3. **agy 账号** —— 多账号、主账号标记；Enter 切换登录账号
+4. **额度** —— 当前账号的 5h/每周额度与重置倒计时；`r` 在后台线程刷新（约 8 秒，不阻塞界面）
+
+`↑↓/jk` 选择、`Tab`/`1-4` 切面板、`Enter` 执行、`d` 打开检测结果、`q` 退出。
+切换前会检查运行中的 agy 并在状态栏显示错误；编辑配置等复杂操作仍走命令行。
+
 ## 环境变量
 
 | 变量 | 默认 | 作用 |
@@ -211,6 +247,8 @@ ccsw agy auto --watch --interval 300 # 常驻监听；主账号重置后自动�
 - Antigravity 账号切换按 Linux 的**文件令牌**实现；macOS/Windows 的系统钥匙串存储暂不支持。
 - 额度只能查「当前登录」的账号（upstream 同款限制）；其他账号依赖上次缓存 + 切换探测。
 - 检测到同一 HOME 下运行中的 agy 时默认拒绝切号（`--force` 强制）；运行中的会话不会热切号。
+- `detect` 只扫描当前用户已知位置和内置工具清单，不扫描其他用户/其他 HOME、不读取 Key 明文。
+- `tui` 需要交互终端，只提供展示与基础切换；新增/编辑配置仍用命令行。
 - 没有实现 CC Switch 的代理/故障转移、用量统计、MCP/Skills 管理等功能。
 
 ## License

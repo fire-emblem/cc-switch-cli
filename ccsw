@@ -32,10 +32,12 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import copy
 import difflib
 import fcntl
 import hashlib
+import io
 import json
 import os
 import re
@@ -43,9 +45,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 from datetime import datetime, timedelta, timezone
+
+try:
+    import curses
+except ImportError:  # pragma: no cover - 非 POSIX 平台
+    curses = None
 
 # ---------------------------------------------------------------------------
 # 常量：镜像 src-tauri/src/live/floor.rs 与 live/project/claude.rs（v4.0.44）
@@ -2028,6 +2036,619 @@ def cmd_agy_auto(args) -> int:
 
 
 # ---------------------------------------------------------------------------
+# 环境检测（ccsw detect）
+# ---------------------------------------------------------------------------
+
+KNOWN_CLIS = [
+    ("claude", "Claude Code"),
+    ("codex", "Codex"),
+    ("gemini", "Gemini CLI"),
+    ("agy", "Antigravity CLI"),
+    ("opencode", "OpenCode"),
+    ("grok", "Grok Build"),
+    ("qwen", "Qwen Code"),
+    ("crush", "Crush"),
+    ("kimi", "Kimi Code"),
+    ("dsh", "MiniMax Code"),
+    ("pi", "Oh My Pi"),
+]
+
+DETECT_SECRET_ENV = [
+    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY",
+    "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL",
+    "XAI_API_KEY", "DEEPSEEK_API_KEY", "MOONSHOT_API_KEY", "ZHIPU_API_KEY",
+    "OPENROUTER_API_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
+    "AWS_BEARER_TOKEN_BEDROCK", "GOOGLE_APPLICATION_CREDENTIALS",
+]
+
+DETECT_PLAIN_ENV = [
+    "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL",
+    "CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CONFIG_DIR",
+]
+
+
+def _cli_version(path: str) -> str:
+    try:
+        proc = subprocess.run([path, "--version"], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=5)
+        text = (proc.stdout or proc.stderr).strip()
+        return text.splitlines()[0][:100] if text else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def detect_clis() -> list[dict]:
+    rows = []
+    for command, label in KNOWN_CLIS:
+        path = shutil.which(command)
+        rows.append({"command": command, "label": label, "path": path,
+                     "version": _cli_version(path) if path else None})
+    return rows
+
+
+def detect_claude_login() -> dict:
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude")
+    identity = None
+    profile_path = None
+    for candidate in (os.path.join(HOME, ".claude.json"),
+                      os.path.join(config_dir, ".claude.json")):
+        doc = read_json_or_none(candidate)
+        if isinstance(doc, dict) and isinstance(doc.get("oauthAccount"), dict):
+            account = doc["oauthAccount"]
+            identity = {
+                "email": account.get("emailAddress"),
+                "org": account.get("organizationName"),
+                "accountUuid": account.get("accountUuid"),
+            }
+            profile_path = candidate
+            break
+    credentials = os.path.join(config_dir, ".credentials.json")
+    return {
+        "configDir": config_dir,
+        "oauthAccount": identity,
+        "profilePath": profile_path,
+        "credentialsPresent": os.path.isfile(credentials),
+    }
+
+
+def detect_state() -> dict:
+    store = load_store()
+    claude = ensure_app(store, "claude")
+    agy = ensure_app(store, "agy")
+    claude_providers = [
+        {"id": p.get("id"), "name": p.get("name"), "category": p.get("category"),
+         "summary": fmt_provider_brief(p)}
+        for p in claude["providers"].values()
+    ]
+    agy_cards = []
+    for provider in agy["providers"].values():
+        projection_ = agy_projection(provider.get("settingsConfig") or {})
+        agy_cards.append({
+            "id": provider.get("id"), "name": provider.get("name"),
+            "category": provider.get("category"),
+            "official": agy_is_official(provider),
+            "model": projection_.get("model"),
+            "endpoint": projection_.get("base_url"),
+        })
+    accounts_store = load_agy_accounts()
+    account_rows = [
+        {"id": a["id"], "email": a.get("email"),
+         "current": a["id"] == accounts_store.get("current"),
+         "primary": a["id"] == accounts_store.get("primary"),
+         "lastQuota": a.get("lastQuota")}
+        for a in accounts_store["accounts"].values()
+    ]
+    live_email = None
+    live = read_live_credential()
+    if live is not None:
+        try:
+            live_email = agy_credential_identity(live).get("email")
+        except CcswError:
+            live_email = None
+    return {
+        "claude": {"current": claude.get("current"), "providers": claude_providers},
+        "agy": {
+            "currentCard": agy.get("current"),
+            "cards": agy_cards,
+            "accountsCurrent": accounts_store.get("current"),
+            "accountsPrimary": accounts_store.get("primary"),
+            "liveEmail": live_email,
+            "accounts": account_rows,
+        },
+        "paths": {
+            "store": store_path(),
+            "claudeSettings": settings_path(),
+            "agyToken": agy_token_path(),
+            "agyAccounts": agy_accounts_path(),
+        },
+        "agyRunning": agy_running(),
+    }
+
+
+def detect_env() -> dict:
+    secrets = []
+    for name in DETECT_SECRET_ENV:
+        value = os.environ.get(name)
+        secrets.append({"name": name, "set": value is not None,
+                        "length": len(value or "")})
+    plain = [{"name": name, "value": os.environ.get(name)}
+             for name in DETECT_PLAIN_ENV if os.environ.get(name) is not None]
+    return {"secrets": secrets, "plain": plain}
+
+
+def collect_detect() -> dict:
+    return {
+        "tools": detect_clis(),
+        "claudeLogin": detect_claude_login(),
+        "state": detect_state(),
+        "env": detect_env(),
+    }
+
+
+def _detect_hints(data: dict) -> list[str]:
+    hints = []
+    secrets = {item["name"]: item["set"] for item in data["env"]["secrets"]}
+    claude = data["state"]["claude"]
+    if (secrets.get("ANTHROPIC_AUTH_TOKEN") or secrets.get("ANTHROPIC_API_KEY")) \
+            and not claude["providers"]:
+        hints.append("检测到 ANTHROPIC_* Key 但供应商库为空：ccsw init 后 "
+                     "ccsw add --name 当前环境 --from-env")
+    login = data["claudeLogin"]
+    if not login["oauthAccount"] and not login["credentialsPresent"]:
+        hints.append("Claude Code 未检测到官方登录；如需订阅账号：claude auth login")
+    agy = data["state"]["agy"]
+    if len(agy["accounts"]) < 2:
+        hints.append("agy 账号少于 2 个，暂不能自动轮换：登录其他 Google 账号后 "
+                     "ccsw agy account capture")
+    if data["state"]["agyRunning"]:
+        hints.append("检测到运行中的 agy：切号/自动切换默认拒绝（--force 强制）")
+    if secrets.get("GEMINI_API_KEY") and not any(c["official"] is False for c in agy["cards"]):
+        hints.append("检测到 GEMINI_API_KEY；如需 Key 卡：ccsw agy add --name GeminiKey "
+                     "--api-key \"$GEMINI_API_KEY\" --model \"Gemini 4 Neon (High)\"")
+    return hints
+
+
+def _detect_lines(data: dict) -> list[str]:
+    lines = ["== AI CLI =="]
+    for tool in data["tools"]:
+        mark = "✓" if tool["path"] else "✗"
+        version = tool["version"] or ("已安装（版本未知）" if tool["path"] else "未安装")
+        lines.append(f"  {mark} {tool['label']:<16} {version}")
+    lines.append("")
+    lines.append("== Claude Code ==")
+    login = data["claudeLogin"]
+    lines.append(f"  配置目录: {login['configDir']}")
+    if login["oauthAccount"]:
+        email = login["oauthAccount"].get("email") or "(无邮箱)"
+        org = login["oauthAccount"].get("org") or ""
+        lines.append(f"  官方登录: {email}" + (f"（{org}）" if org else ""))
+    else:
+        lines.append("  官方登录: 未检测到（无 oauthAccount）")
+    lines.append(f"  凭据文件: {'有' if login['credentialsPresent'] else '无'}")
+    claude = data["state"]["claude"]
+    lines.append(f"  供应商库: {len(claude['providers'])} 个，当前 {claude['current'] or '(无)'}")
+    for provider in claude["providers"]:
+        mark = "*" if provider["id"] == claude["current"] else " "
+        brief = f"  {provider['summary']}" if provider["summary"] else ""
+        lines.append(f"    {mark} {provider['name']} [{provider['category'] or '-'}]{brief}")
+    lines.append("")
+    lines.append("== Antigravity CLI ==")
+    agy = data["state"]["agy"]
+    lines.append(f"  登录账号: {agy['liveEmail'] or '(未检测到令牌)'}")
+    cards = agy["cards"]
+    current_card = next((c for c in cards if c["id"] == agy["currentCard"]), None)
+    if current_card:
+        mode = "官方登录" if current_card["official"] else ("Key" if current_card["endpoint"] else "原生")
+        lines.append(f"  当前卡: {current_card['name']} [{mode}] model={current_card['model'] or '-'}")
+    else:
+        lines.append("  当前卡: (无)")
+    running = data["state"]["agyRunning"]
+    lines.append(f"  账号库: {len(agy['accounts'])} 个 | 运行中 agy: "
+                 + (f"{len(running)} 个（PID {', '.join(map(str, running[:3]))}）" if running else "无"))
+    for account in agy["accounts"]:
+        marks = ("*" if account["current"] else " ") + ("主" if account["primary"] else " ")
+        name = account.get("email") or account["id"]
+        quota = ""
+        last = account.get("lastQuota")
+        if isinstance(last, dict) and last.get("tiers"):
+            parts = []
+            for group in ("gemini", "3p"):
+                five = _tier(last["tiers"], "gemini-5h" if group == "gemini" else "3p-5h")
+                if five is not None:
+                    parts.append(f"{AGY_GROUP_LABEL[group]} 5h {five['remaining'] * 100:.0f}%")
+            quota = "  " + " | ".join(parts) if parts else ""
+        lines.append(f"    {marks} {name}{quota}")
+    lines.append("")
+    lines.append("== 环境变量（Key 只显示是否设置）==")
+    for item in data["env"]["secrets"]:
+        if item["set"]:
+            lines.append(f"  {item['name']:<32} 已设置（长度 {item['length']}）")
+    for item in data["env"]["plain"]:
+        lines.append(f"  {item['name']:<32} {item['value']}")
+    if not data["env"]["secrets"] and not data["env"]["plain"]:
+        lines.append("  （无）")
+    lines.append("")
+    lines.append("== 存储 ==")
+    for key, value in data["state"]["paths"].items():
+        lines.append(f"  {key:<14} {value}")
+    hints = _detect_hints(data)
+    if hints:
+        lines.append("")
+        lines.append("== 建议 ==")
+        for hint in hints:
+            lines.append(f"  * {hint}")
+    return lines
+
+
+def cmd_detect(args) -> int:
+    data = collect_detect()
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        print("\n".join(_detect_lines(data)))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# 终端仪表盘（ccsw tui）
+# ---------------------------------------------------------------------------
+
+TUI_TABS = ["Claude 供应商", "agy 卡", "agy 账号", "额度"]
+
+
+def _tui_collect() -> dict:
+    return detect_state()
+
+
+def _tui_panel_lines(data: dict, tab: int, quota_tiers) -> list[str]:
+    if tab == 0:
+        claude = data["claude"]
+        if not claude["providers"]:
+            return ["（空）先运行 ccsw init"]
+        lines = []
+        for provider in claude["providers"]:
+            mark = "*" if provider["id"] == claude["current"] else " "
+            brief = f"  {provider['summary']}" if provider["summary"] else ""
+            lines.append(f"{mark} {provider['name']} [{provider['category'] or '-'}]{brief}")
+        return lines
+    if tab == 1:
+        agy = data["agy"]
+        if not agy["cards"]:
+            return ["（空）先运行 ccsw agy init"]
+        lines = []
+        for card in agy["cards"]:
+            mark = "*" if card["id"] == agy["currentCard"] else " "
+            mode = "官方" if card["official"] else ("Key" if card["endpoint"] else "原生")
+            lines.append(f"{mark} {card['name']} [{mode}]  model={card['model'] or '-'}")
+        return lines
+    if tab == 2:
+        agy = data["agy"]
+        if not agy["accounts"]:
+            return ["（空）ccsw agy account capture 收录当前登录"]
+        lines = []
+        for account in agy["accounts"]:
+            marks = ("*" if account["current"] else " ") + ("主" if account["primary"] else " ")
+            name = account.get("email") or account["id"]
+            quota = ""
+            last = account.get("lastQuota")
+            if isinstance(last, dict) and last.get("tiers"):
+                parts = []
+                for group in ("gemini", "3p"):
+                    five = _tier(last["tiers"], "gemini-5h" if group == "gemini" else "3p-5h")
+                    if five is not None:
+                        parts.append(f"{AGY_GROUP_LABEL[group]} 5h {five['remaining'] * 100:.0f}%")
+                quota = "  " + " | ".join(parts)
+            lines.append(f"{marks} {name}{quota}")
+        return lines
+    # 额度页
+    tiers = quota_tiers
+    if tiers is None:
+        accounts = data["agy"]["accounts"]
+        current = next((a for a in accounts if a["current"]), None)
+        if current and isinstance(current.get("lastQuota"), dict):
+            tiers = current["lastQuota"].get("tiers")
+    if not tiers:
+        return ["按 r 查询当前账号额度（约 8 秒）"]
+    lines = []
+    for tier in tiers:
+        reset = parse_iso_utc(tier.get("resetsAt"))
+        reset_text = reset.astimezone().strftime("%m-%d %H:%M") if reset else "-"
+        lines.append(f"{AGY_GROUP_LABEL.get(tier['group'], tier['group']):<12} "
+                     f"{tier['window']:<7} 剩余 {tier['remaining'] * 100:>3.0f}%  "
+                     f"{reset_text} {human_until(reset)}")
+    return lines
+
+
+def _tui_safe(stdscr, row: int, col: int, text: str, attr: int = 0, max_width=None) -> None:
+    height, width = stdscr.getmaxyx()
+    if row < 0 or row >= height or col >= width:
+        return
+    limit = width - col - 1
+    if max_width is not None:
+        limit = min(limit, max_width)
+    try:
+        stdscr.addnstr(row, col, text, max(0, limit), attr)
+    except curses.error:
+        pass
+
+
+def _tui_find(items, item_id):
+    for item in items:
+        if item.get("id") == item_id:
+            return item
+    return None
+
+
+def _tui_capture(action) -> str:
+    buffer = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buffer), contextlib.redirect_stderr(buffer):
+            action()
+        text = buffer.getvalue().strip()
+        return text.splitlines()[-1] if text else "完成"
+    except CcswError as error:
+        return f"失败: {error}"
+
+
+def _tui_activate(data: dict, tab: int, index: int) -> tuple[str, dict]:
+    if tab == 0:
+        providers = data["claude"]["providers"]
+        if not providers:
+            return "供应商库为空：先 ccsw init", data
+        provider = providers[min(index, len(providers) - 1)]
+        message = _tui_capture(lambda: cmd_use(argparse.Namespace(ref=provider["id"])))
+        return message, _tui_collect()
+    if tab == 1:
+        cards = data["agy"]["cards"]
+        if not cards:
+            return "没有 agy 卡：先 ccsw agy init", data
+        card = cards[min(index, len(cards) - 1)]
+        message = _tui_capture(lambda: cmd_agy_use(argparse.Namespace(ref=card["id"])))
+        return message, _tui_collect()
+    if tab == 2:
+        accounts = data["agy"]["accounts"]
+        if not accounts:
+            return "账号库为空：ccsw agy account capture", data
+        account = accounts[min(index, len(accounts) - 1)]
+        message = _tui_capture(lambda: cmd_agy_account_use(
+            argparse.Namespace(ref=account["id"], force=False)))
+        return message, _tui_collect()
+    return "额度页没有可切换的对象（按 r 刷新）", data
+
+
+def _tui_start_quota(state: dict) -> None:
+    state["quota_loading"] = True
+
+    def work():
+        try:
+            state["quota_result"] = (None, run_agy_quota())
+        except CcswError as error:
+            state["quota_result"] = (str(error), None)
+
+    threading.Thread(target=work, daemon=True).start()
+
+
+def _tui_run_agy(stdscr, provider: dict) -> str:
+    try:
+        launch_args, sets, unsets = agy_launch(provider)
+        binary = find_agy_bin()
+    except CcswError as error:
+        return f"启动失败: {error}"
+    env = os.environ.copy()
+    for key in unsets:
+        env.pop(key, None)
+    env.update(sets)
+    curses.def_prog_mode()
+    curses.endwin()
+    try:
+        subprocess.call([binary, *launch_args], env=env)
+        return "agy 已退出"
+    except OSError as error:
+        return f"启动失败: {error}"
+    finally:
+        curses.reset_prog_mode()
+        stdscr.refresh()
+
+
+def _tui_detect_view(stdscr) -> None:
+    lines = _detect_lines(collect_detect())
+    offset = 0
+    while True:
+        stdscr.erase()
+        height, width = stdscr.getmaxyx()
+        for row in range(height - 1):
+            if offset + row >= len(lines):
+                break
+            _tui_safe(stdscr, row, 0, lines[offset + row], 0, max_width=width - 1)
+        _tui_safe(stdscr, height - 1, 0, "↑↓/jk 滚动  q/Esc 返回", curses.A_REVERSE,
+                  max_width=width - 1)
+        stdscr.refresh()
+        key = stdscr.getch()
+        if key in (ord("q"), 27):
+            break
+        if key in (curses.KEY_UP, ord("k")):
+            offset = max(0, offset - 1)
+        elif key in (curses.KEY_DOWN, ord("j")):
+            offset = min(max(0, len(lines) - 1), offset + 1)
+        elif key == curses.KEY_PPAGE:
+            offset = max(0, offset - (height - 2))
+        elif key == curses.KEY_NPAGE:
+            offset = min(max(0, len(lines) - 1), offset + (height - 2))
+
+
+def _tui_draw(stdscr, data: dict, state: dict) -> None:
+    stdscr.erase()
+    height, width = stdscr.getmaxyx()
+    if height < 12 or width < 50:
+        _tui_safe(stdscr, 0, 0, "终端太小（至少 50x12）")
+        stdscr.refresh()
+        return
+    _tui_safe(stdscr, 0, 0, "ccsw 终端仪表盘", curses.A_BOLD)
+    column = 0
+    for index, name in enumerate(TUI_TABS):
+        label = f" {index + 1} {name} "
+        attr = curses.A_REVERSE if index == state["tab"] else curses.A_DIM
+        _tui_safe(stdscr, 1, column, label, attr)
+        column += len(label) + 1
+    stdscr.hline(2, 0, curses.ACS_HLINE, width - 1)
+
+    claude = data["claude"]
+    current_provider = _tui_find(claude["providers"], claude["current"])
+    claude_text = "Claude: "
+    if current_provider:
+        claude_text += f"{current_provider['name']}"
+        if current_provider["summary"]:
+            claude_text += f"  {current_provider['summary']}"
+    else:
+        claude_text += "(无当前供应商)"
+    _tui_safe(stdscr, 3, 0, claude_text, max_width=width - 1)
+
+    agy = data["agy"]
+    current_card = _tui_find(agy["cards"], agy["currentCard"])
+    agy_text = "agy: "
+    agy_text += f"卡 {current_card['name']}" if current_card else "卡 (无)"
+    if current_card and current_card.get("model"):
+        agy_text += f" ({current_card['model']})"
+    agy_text += f" | 登录 {agy['liveEmail'] or '(无)'}"
+    running = data["agyRunning"]
+    agy_text += f" | 运行中 {len(running)} 个" if running else " | 运行中 无"
+    _tui_safe(stdscr, 4, 0, agy_text, max_width=width - 1)
+
+    quota_text = "额度: "
+    current_account = next((a for a in agy["accounts"] if a["current"]), None)
+    if current_account and isinstance(current_account.get("lastQuota"), dict) \
+            and current_account["lastQuota"].get("tiers"):
+        parts = []
+        for group in ("gemini", "3p"):
+            five = _tier(current_account["lastQuota"]["tiers"],
+                         "gemini-5h" if group == "gemini" else "3p-5h")
+            if five is not None:
+                parts.append(f"{AGY_GROUP_LABEL[group]} 5h {five['remaining'] * 100:.0f}%")
+        quota_text += " | ".join(parts) if parts else "缓存缺失（按 r 刷新）"
+    else:
+        quota_text += "未查询（按 r 刷新）"
+    if state.get("quota_loading"):
+        quota_text += "  查询中…"
+    _tui_safe(stdscr, 5, 0, quota_text, max_width=width - 1)
+
+    lines = _tui_panel_lines(data, state["tab"], state.get("quota_tiers"))
+    start_row = 7
+    visible_rows = height - start_row - 2
+    selection = min(state["sel"][state["tab"]], max(0, len(lines) - 1))
+    state["sel"][state["tab"]] = selection
+    offset = 0 if state["tab"] == 3 else max(0, selection - visible_rows + 1)
+    for row in range(min(visible_rows, max(0, len(lines) - offset))):
+        index = offset + row
+        attr = curses.A_REVERSE if state["tab"] < 3 and index == selection else 0
+        _tui_safe(stdscr, start_row + row, 1, lines[index], attr, max_width=width - 2)
+
+    status = state.get("status") or "就绪"
+    if state.get("quota_loading"):
+        status = "额度查询中（约 8 秒）… " + status
+    _tui_safe(stdscr, height - 2, 0, status, curses.A_DIM, max_width=width - 1)
+    help_text = ("↑↓/jk 选择  Enter 切换  g 启动 agy  r 刷新额度  d 检测  "
+                 "Tab 面板  q 退出")
+    _tui_safe(stdscr, height - 1, 0, help_text, curses.A_DIM, max_width=width - 1)
+    stdscr.refresh()
+
+
+def _tui_main(stdscr) -> None:
+    curses.curs_set(0)
+    stdscr.keypad(True)
+    stdscr.timeout(200)
+    try:
+        curses.start_color()
+        curses.use_default_colors()
+    except curses.error:
+        pass
+    state = {
+        "tab": 0,
+        "sel": [0, 0, 0, 0],
+        "status": "就绪",
+        "quota_tiers": None,
+        "quota_loading": False,
+        "quota_result": None,
+    }
+    data = _tui_collect()
+    while True:
+        result = state.get("quota_result")
+        if result is not None:
+            state["quota_result"] = None
+            state["quota_loading"] = False
+            error, tiers = result
+            if error:
+                state["status"] = f"额度查询失败: {error}"
+            else:
+                state["quota_tiers"] = tiers
+                try:
+                    accounts = load_agy_accounts()
+                    live = read_live_credential()
+                    if live is not None:
+                        account = capture_into_store(accounts, live)
+                        record_agy_quota(accounts, account, tiers)
+                except CcswError:
+                    pass
+                state["status"] = "额度已刷新"
+                data = _tui_collect()
+
+        _tui_draw(stdscr, data, state)
+        key = stdscr.getch()
+        if key == -1:
+            continue
+        if key in (ord("q"), ord("Q")):
+            break
+        if key == ord("\t"):
+            state["tab"] = (state["tab"] + 1) % len(TUI_TABS)
+        elif key == curses.KEY_BTAB:
+            state["tab"] = (state["tab"] - 1) % len(TUI_TABS)
+        elif key in (ord("1"), ord("2"), ord("3"), ord("4")):
+            state["tab"] = key - ord("1")
+        elif key in (curses.KEY_UP, ord("k")):
+            state["sel"][state["tab"]] = max(0, state["sel"][state["tab"]] - 1)
+        elif key in (curses.KEY_DOWN, ord("j")):
+            lines = _tui_panel_lines(data, state["tab"], state.get("quota_tiers"))
+            state["sel"][state["tab"]] = min(max(0, len(lines) - 1),
+                                            state["sel"][state["tab"]] + 1)
+        elif key in (curses.KEY_ENTER, ord("\n"), ord("\r")):
+            message, data = _tui_activate(data, state["tab"], state["sel"][state["tab"]])
+            state["status"] = message
+        elif key in (ord("g"), ord("G")):
+            if state["tab"] == 1:
+                cards = data["agy"]["cards"]
+                if cards:
+                    card = cards[min(state["sel"][1], len(cards) - 1)]
+                    store = load_store()
+                    manager = ensure_app(store, "agy")
+                    provider = manager["providers"].get(card["id"])
+                    if provider:
+                        state["status"] = "启动 agy…"
+                        _tui_draw(stdscr, data, state)
+                        state["status"] = _tui_run_agy(stdscr, provider)
+                        data = _tui_collect()
+        elif key in (ord("r"), ord("R")):
+            if not state["quota_loading"]:
+                _tui_start_quota(state)
+                state["status"] = "额度查询中（约 8 秒）…"
+        elif key in (ord("d"), ord("D")):
+            state["status"] = "检测中…"
+            _tui_draw(stdscr, data, state)
+            _tui_detect_view(stdscr)
+            state["status"] = "检测完成"
+            data = _tui_collect()
+
+
+def cmd_tui(args) -> int:
+    if curses is None:
+        raise CcswError("当前 Python 没有 curses 模块")
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise CcswError("ccsw tui 需要在交互终端中运行（stdin/stdout 必须是 TTY）")
+    curses.wrapper(_tui_main)
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -2053,7 +2674,11 @@ def build_parser() -> argparse.ArgumentParser:
                "  ccsw agy account capture --primary  # 收录当前登录账号\n"
                "  ccsw agy quota                      # 查询当前账号额度\n"
                "  ccsw agy auto                       # 5h 额度耗尽自动换号\n"
-               "  ccsw agy auto --watch --interval 300\n",
+               "  ccsw agy auto --watch --interval 300\n"
+               "\n"
+               "环境检测与终端界面:\n"
+               "  ccsw detect [--json]                # AI CLI/登录态/Key(脱敏)/存储检测\n"
+               "  ccsw tui                            # 终端仪表盘（交互）\n",
         formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd")
 
@@ -2113,6 +2738,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_path = sub.add_parser("path", help="显示各文件路径")
     p_path.set_defaults(func=cmd_path)
+
+    p_detect = sub.add_parser("detect", help="检测本机 AI CLI、登录态、环境 Key 与存储")
+    p_detect.add_argument("--json", action="store_true", help="输出 JSON")
+    p_detect.set_defaults(func=cmd_detect)
+
+    p_tui = sub.add_parser("tui", help="终端仪表盘（只读 + 基础操作）")
+    p_tui.set_defaults(func=cmd_tui)
 
     p_sweep = sub.add_parser("_sweep")
     p_sweep.set_defaults(func=cmd__sweep)
