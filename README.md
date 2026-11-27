@@ -4,6 +4,7 @@
 
 - **Claude Code** —— 供应商（API 中转/官方登录）切换，直接改写 `~/.claude/settings.json`
 - **Antigravity CLI（`agy` / 反重力）** —— 官方登录卡与第三方 Key 卡的配置与启动
+- **多 Antigravity 账号** —— 账号收录、切号、额度查询，以及**额度耗尽自动切换 / 重置切回主账号 / 启动前预检**（upstream 只有手动切号，自动轮换是本项目增强）
 
 供应商存储与 CC Switch 兼容：`~/.cc-switch/config.json`（`MultiAppConfig` v2，0600）。
 切换语义对齐 CC Switch **v4.0.44** 源码（见[语义对照](#语义对照upstream-v4044)）。
@@ -67,6 +68,13 @@ ccsw agy add --name Relay --api-key sk-xxx \
      --endpoint https://relay.example --model "Gemini 3.8 Flash (Medium)"
 ccsw agy use Relay
 ccsw agy run Relay
+
+# 4. 多账号与额度（官方登录）
+ccsw agy account capture --primary   # 收录当前登录账号为主账号
+#   换另一个 Google 账号登录 agy 后，再 capture 一次即可添加
+ccsw agy quota                       # 查询当前账号额度（agy -p /usage）
+ccsw agy auto                        # 5h 额度耗尽时自动切到有额度的账号
+ccsw agy auto --watch --interval 300 # 常驻监听；主账号重置后自动切回
 ```
 
 模型显示名可用 `agy models` 查询（第一列是 CLI 别名，**第二列**才是可写入配置的显示名）。
@@ -99,8 +107,15 @@ ccsw agy run Relay
 | `ccsw agy show <ref> [--reveal]` | 查看配置（默认隐藏敏感值） |
 | `ccsw agy add --name ...` | 添加卡：`--api-key`/`--endpoint`/`--model`/`--official`/`--file` |
 | `ccsw agy use <ref>` | 设为当前卡（Key 卡会准备私有目录） |
-| `ccsw agy run <ref> [-- 参数...]` | 按该卡启动 agy |
+| `ccsw agy run [--no-auto] <ref> [-- 参数...]` | 按该卡启动 agy；官方卡默认启动前预检额度 |
 | `ccsw agy remove <ref>` | 删除卡（**保留**私有目录与会话记录） |
+| `ccsw agy account capture [--label N] [--primary]` | 收录 agy 当前登录账号 |
+| `ccsw agy account list` / `ls` | 列出已收录账号与缓存额度 |
+| `ccsw agy account use [--force] <ref>` | 切换 agy 登录账号（会先收录当前账号） |
+| `ccsw agy account primary <ref>` | 设为主账号（重置后切回目标） |
+| `ccsw agy account remove <ref>` | 从账号库删除（不影响 agy 登录） |
+| `ccsw agy quota [--json] [--account <ref>]` | 查询官方额度（`agy -p /usage`） |
+| `ccsw agy auto [--dry-run] [--watch] ...` | 按额度自动切换账号 |
 
 ## 切换语义（Claude Code）
 
@@ -130,6 +145,28 @@ ccsw agy run Relay
 - 校验：值必须是单行字符串；填了端点必须有 Key；无 Key 按原生登录处理。
 - 不安全的供应商 id（非 `[A-Za-z0-9_.-]`）会按 upstream 规则转成 `<前缀>-<16位哈希>` 目录名，保证跨版本稳定。
 
+## 多 Antigravity 账号与额度自动切换
+
+上述语义对应 upstream 的「授权中心」与额度查询。upstream **没有**自动切换逻辑，本工具补充了：
+
+- **账号收录与切号**：agy 只有一份全局登录。本工具按 upstream 的授权中心语义，把每个账号的整份凭据保存在
+  `~/.cc-switch/headless/agy-accounts.json`（0600），切号 = 原子覆盖 agy 的登录存储。
+  本仓库按 Linux 的 agy 文件存储实现：`~/.gemini/antigravity-cli/antigravity-oauth-token`；
+  macOS/Windows 的钥匙串存储暂不支持。
+- **额度查询**：镜像 upstream，运行 `agy -p /usage --output-format json`（清掉 `GEMINI_API_KEY` /
+  `GOOGLE_GEMINI_BASE_URL`，避免 agy 改走 Key 模式），解析 Gemini 组与 Claude/GPT 组的 5h / 每周额度。
+  与 upstream 相同，**只有当前登录的账号能查**；其他账号只能看上次缓存或按重置时间推断。
+- **自动切换**（`ccsw agy auto`）：
+  - 触发：当前卡片模型所属分组的 **5h 额度耗尽**（`--min-remaining` 可提前到剩余低于阈值）；
+  - 候选：默认「切换 + 查额度」逐個探测，选到真正可用的账号（`--no-probe` 则只看缓存）；
+  - 切回：主账号的 5h 重置时间过后自动探测并切回（`--no-switch-back` 可关闭）；
+  - 启动前预检：`ccsw agy run` 启动官方卡前快速检查（缓存新鲜且可用则 0 额外耗时），
+    `--no-auto` 可跳过；
+  - 常驻：`ccsw agy auto --watch --interval 300`；
+  - 安全：记录/切号前会先收录当前 live 令牌（保住续期后的 token）；检测到**同一 HOME 下运行中的 agy**
+    时默认拒绝切换（`--force` 强制）。运行中的会话不会热切号，续期可能把旧令牌写回。
+- 额度缓存 TTL 默认 120 秒（`CCSW_AGY_QUOTA_TTL`），过期后重新查询。
+
 ## 环境变量
 
 | 变量 | 默认 | 作用 |
@@ -141,6 +178,9 @@ ccsw agy run Relay
 | `CCSW_AGY_SETTINGS` | `~/.gemini/antigravity-cli/settings.json` | 真实 agy 配置（只读） |
 | `CCSW_AGY_CONFIG_DIR` | `~/.gemini/config` | agy 共享配置目录（软链目标） |
 | `CCSW_AGY_PROFILES` | `~/.cc-switch/agy` | agy Key 卡私有目录的上级目录 |
+| `CCSW_AGY_TOKEN` | `~/.gemini/antigravity-cli/antigravity-oauth-token` | agy 官方登录令牌（切号目标） |
+| `CCSW_AGY_ACCOUNTS` | `~/.cc-switch/headless/agy-accounts.json` | 多账号凭据库 |
+| `CCSW_AGY_QUOTA_TTL` | `120` | 额度缓存有效期（秒） |
 
 ## 语义对照（upstream v4.0.44）
 
@@ -168,6 +208,9 @@ ccsw agy run Relay
 - 不支持 Windows。
 - Claude 切换只管理 `settings.json`；shell 导出的同名变量优先级更高。
 - Antigravity Key 卡要求上游兼容 **Gemini 协议**，不能把任意 OpenAI/Anthropic 端点当作 Gemini 使用。
+- Antigravity 账号切换按 Linux 的**文件令牌**实现；macOS/Windows 的系统钥匙串存储暂不支持。
+- 额度只能查「当前登录」的账号（upstream 同款限制）；其他账号依赖上次缓存 + 切换探测。
+- 检测到同一 HOME 下运行中的 agy 时默认拒绝切号（`--force` 强制）；运行中的会话不会热切号。
 - 没有实现 CC Switch 的代理/故障转移、用量统计、MCP/Skills 管理等功能。
 
 ## License
