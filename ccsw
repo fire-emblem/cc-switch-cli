@@ -1692,6 +1692,22 @@ def quota_usable(tiers, groups, min_remaining: float = 0.0):
     return True
 
 
+def quota_status_text(tiers, groups, min_remaining: float = 0.0) -> str:
+    """人话描述当前额度：分组 + 5h/周剩余（用于自动切换日志）。"""
+    segments = []
+    for group in groups:
+        five = _tier(tiers, "gemini-5h" if group == "gemini" else "3p-5h")
+        weekly = _tier(tiers, "gemini-weekly" if group == "gemini" else "3p-weekly")
+        parts = []
+        if five is not None:
+            parts.append(f"5h {five['remaining'] * 100:.0f}%")
+        if weekly is not None:
+            parts.append(f"周 {weekly['remaining'] * 100:.0f}%")
+        if parts:
+            segments.append(f"{AGY_GROUP_LABEL[group]} " + "/".join(parts))
+    return "；".join(segments) if segments else "额度未知"
+
+
 def cached_agy_usable(account: dict, groups, min_remaining: float):
     last = account.get("lastQuota")
     if not isinstance(last, dict):
@@ -1776,12 +1792,15 @@ def cmd_agy_account_list(args) -> int:
         if isinstance(last, dict) and last.get("tiers"):
             for group in ("gemini", "3p"):
                 five = _tier(last["tiers"], "gemini-5h" if group == "gemini" else "3p-5h")
+                weekly = _tier(last["tiers"], "gemini-weekly" if group == "gemini" else "3p-weekly")
                 if five is not None:
                     reset = parse_iso_utc(five.get("resetsAt"))
                     reset_text = reset.astimezone().strftime("%m-%d %H:%M") if reset else "-"
+                    weekly_text = (f"/周 {weekly['remaining'] * 100:.0f}%"
+                                   if weekly is not None else "")
                     quota_text.append(
                         f"{AGY_GROUP_LABEL[group]} 5h {five['remaining'] * 100:.0f}%"
-                        f"（{reset_text} 重置）")
+                        f"{weekly_text}（{reset_text} 重置）")
         print(f" {mark}{primary_mark} {name}"
               + (f"  {id_text}" if id_text else "")
               + (f"\n      {'; '.join(quota_text)}" if quota_text else ""))
@@ -1942,7 +1961,8 @@ def auto_step(args, quiet: bool = False) -> dict:
         if not others:
             name = account.get("email") or account["id"]
             if not quiet:
-                _auto_stamp(f"当前账号 {name} 的 5h 额度已耗尽，但只有这一个账号。")
+                _auto_stamp(f"当前账号 {name} 额度不可用（{quota_status_text(tiers, groups, args.min_remaining)}），"
+                            f"但只有这一个账号。")
                 _auto_stamp("用 agy 登录其他 Google 账号后运行: ccsw agy account capture")
             return {"action": "single-account"}
         if args.dry_run:
@@ -2256,8 +2276,12 @@ def _detect_lines(data: dict) -> list[str]:
             parts = []
             for group in ("gemini", "3p"):
                 five = _tier(last["tiers"], "gemini-5h" if group == "gemini" else "3p-5h")
+                weekly = _tier(last["tiers"], "gemini-weekly" if group == "gemini" else "3p-weekly")
                 if five is not None:
-                    parts.append(f"{AGY_GROUP_LABEL[group]} 5h {five['remaining'] * 100:.0f}%")
+                    weekly_text = (f"/周 {weekly['remaining'] * 100:.0f}%"
+                                   if weekly is not None else "")
+                    parts.append(f"{AGY_GROUP_LABEL[group]} 5h "
+                                 f"{five['remaining'] * 100:.0f}%{weekly_text}")
             quota = "  " + " | ".join(parts) if parts else ""
         lines.append(f"    {marks} {name}{quota}")
     lines.append("")
@@ -2337,8 +2361,12 @@ def _tui_panel_lines(data: dict, tab: int, quota_tiers) -> list[str]:
                 parts = []
                 for group in ("gemini", "3p"):
                     five = _tier(last["tiers"], "gemini-5h" if group == "gemini" else "3p-5h")
+                    weekly = _tier(last["tiers"], "gemini-weekly" if group == "gemini" else "3p-weekly")
                     if five is not None:
-                        parts.append(f"{AGY_GROUP_LABEL[group]} 5h {five['remaining'] * 100:.0f}%")
+                        weekly_text = (f"/周 {weekly['remaining'] * 100:.0f}%"
+                                       if weekly is not None else "")
+                        parts.append(f"{AGY_GROUP_LABEL[group]} 5h "
+                                     f"{five['remaining'] * 100:.0f}%{weekly_text}")
                 quota = "  " + " | ".join(parts)
             lines.append(f"{marks} {name}{quota}")
         return lines
@@ -2524,8 +2552,13 @@ def _tui_draw(stdscr, data: dict, state: dict) -> None:
         for group in ("gemini", "3p"):
             five = _tier(current_account["lastQuota"]["tiers"],
                          "gemini-5h" if group == "gemini" else "3p-5h")
+            weekly = _tier(current_account["lastQuota"]["tiers"],
+                           "gemini-weekly" if group == "gemini" else "3p-weekly")
             if five is not None:
-                parts.append(f"{AGY_GROUP_LABEL[group]} 5h {five['remaining'] * 100:.0f}%")
+                weekly_text = (f"/周 {weekly['remaining'] * 100:.0f}%"
+                               if weekly is not None else "")
+                parts.append(f"{AGY_GROUP_LABEL[group]} 5h "
+                             f"{five['remaining'] * 100:.0f}%{weekly_text}")
         quota_text += " | ".join(parts) if parts else "缓存缺失（按 r 刷新）"
     else:
         quota_text += "未查询（按 r 刷新）"
