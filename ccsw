@@ -1923,13 +1923,18 @@ def _switch_back_due(store: dict, groups, min_remaining: float) -> dict | None:
         return None
     now = datetime.now(timezone.utc)
     for group in groups:
-        five = _tier(last["tiers"], "gemini-5h" if group == "gemini" else "3p-5h")
-        if five is None:
-            continue
-        reset = parse_iso_utc(five.get("resetsAt"))
-        if (float(five.get("remaining") or 0.0) <= min_remaining and reset is not None
-                and now >= reset):
-            return account
+        checks = [
+            ("gemini-5h" if group == "gemini" else "3p-5h", min_remaining),
+            ("gemini-weekly" if group == "gemini" else "3p-weekly", 0.0),
+        ]
+        for bucket, threshold in checks:
+            tier = _tier(last["tiers"], bucket)
+            if tier is None:
+                continue
+            reset = parse_iso_utc(tier.get("resetsAt"))
+            if (float(tier.get("remaining") or 0.0) <= threshold
+                    and reset is not None and now >= reset):
+                return account
     return None
 
 

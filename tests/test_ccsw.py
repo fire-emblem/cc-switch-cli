@@ -402,6 +402,27 @@ class CcswTest(unittest.TestCase):
         self.assertIn("已自动切回", proc.stdout)
         self.assertEqual(self.live_email(), "a@example.com")
 
+    def test_agy_auto_switches_back_after_weekly_reset(self):
+        self.setup_two_accounts()
+        self.ccsw("agy", "account", "use", "b@example.com")
+        store = self.accounts()
+        store["accounts"]["a@example.com"]["lastQuota"] = {
+            "queriedAt": int(time.time() * 1000),
+            "tiers": [
+                {"bucket": "gemini-5h", "group": "gemini", "window": "5h",
+                 "remaining": 0.9, "resetsAt": iso_in(3600)},
+                {"bucket": "gemini-weekly", "group": "gemini", "window": "weekly",
+                 "remaining": 0.0, "resetsAt": iso_in(-60)},
+            ],
+        }
+        (self.home / ".cc-switch" / "headless" / "agy-accounts.json").write_text(
+            json.dumps(store))
+        self.write_quota("a@example.com", gem_5h=0.9, gem_week=0.6)
+        self.write_quota("b@example.com", gem_5h=0.8, gem_week=0.5)
+        proc = self.ccsw("agy", "auto")
+        self.assertIn("已自动切回", proc.stdout)
+        self.assertEqual(self.live_email(), "a@example.com")
+
     def test_agy_auto_restores_when_no_account_usable(self):
         self.setup_two_accounts()
         self.write_quota("a@example.com", gem_5h=0.0, gem_week=0.5)
